@@ -12,14 +12,14 @@
 
 #include <metarpc/tradelocker.hpp>
 
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "stop_on_signal.hpp"
@@ -62,11 +62,38 @@ inline void warnAboutConnections(const std::vector<std::string>& ids) {
     for (const std::string& id : ids) std::cerr << "WARNING: connection " << id << " could not be closed. It may still be open and billed. Call disconnect with this id.\n";
 }
 
-/// True while a position has to be closed first: then Disconnect waits a little when the window is closed.
-inline std::atomic<bool>& closeComesFirst() {
-    static std::atomic<bool> one{false};
-    return one;
-}
+/// The close of a position must not be overtaken by Disconnect: the service would refuse a close that still waits behind another trade, and the position stays open.
+class CloseBeforeDisconnect {
+public:
+    static CloseBeforeDisconnect& get() {
+        static CloseBeforeDisconnect one;
+        return one;
+    }
+    /// A position may be open and has to be closed, or nothing is open (any more).
+    void expect(bool close) { set(close ? State::Expected : State::Nothing); }
+    void sent() { set(State::Sent); }
+    void answered() { set(State::Answered); }
+
+    /// Returns when the close is answered, or 2 seconds after it was sent. A close that is not sent within 1.5 seconds is not waited for: Windows gives 5 seconds in all.
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait_for(lock, std::chrono::milliseconds(1500), [this] { return state_ != State::Expected; });
+        if (state_ == State::Sent) changed_.wait_until(lock, sentAt_ + std::chrono::seconds(2), [this] { return state_ != State::Sent; });
+    }
+
+private:
+    enum class State { Nothing, Expected, Sent, Answered };
+    void set(State state) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_ = state;
+        if (state == State::Sent) sentAt_ = std::chrono::steady_clock::now();
+        changed_.notify_all();
+    }
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    State state_ = State::Nothing;
+    std::chrono::steady_clock::time_point sentAt_;
+};
 
 /// The main() of every example. `stop` is cancelled on Ctrl+C.
 inline int runSignedIn(void (*example)(sdk::TradeLockerAccount&, const sdk::CancellationToken& stop)) {
@@ -88,9 +115,8 @@ inline int runSignedIn(void (*example)(sdk::TradeLockerAccount&, const sdk::Canc
                 std::cerr.flush();
             },
             [&account] {
-                for (int i = 0; i < 100 && closeComesFirst(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the close must arrive first
-                static_cast<void>(account.disconnectAll());                   // the warning is printed already
+                CloseBeforeDisconnect::get().wait();
+                static_cast<void>(account.disconnectAll());  // the warning is printed already
             });
         account.connect(chosen);
         stop.throwIfStopped();

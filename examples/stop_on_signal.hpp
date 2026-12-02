@@ -5,7 +5,7 @@
 // A signal handler may do almost nothing, so it only sets a flag. A small thread sees the flag and cancels the token.
 //
 // Windows: when the console window is closed, Windows ends the program after about 5 seconds, whatever it does. So AtWindowClose first prints its warnings,
-// and then everything is closed at the same time. What takes longer than about 4 seconds may stay open.
+// then the position is closed, and Disconnect follows when the close is answered, or 2 seconds after it was sent. What takes longer than about 4 seconds may stay open.
 // Nothing can be done when the program is ended by the Task Manager or by a power cut.
 
 #include <metarpc/tradelocker_common.hpp>
@@ -123,7 +123,7 @@ public:
         if (stopped()) throw Stopped();
     }
 
-    /// The window was closed: about 5 seconds are left. First the warnings, then everything else at the same time.
+    /// The window was closed: about 5 seconds are left. First the warnings, then the normal clean-up and `act` at the same time.
     static void windowClosed() {
         try {
             AtWindowClose::run(true);

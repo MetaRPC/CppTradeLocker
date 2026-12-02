@@ -5,6 +5,7 @@
 #include <metarpc/tradelocker.hpp>
 
 #include <grpcpp/grpcpp.h>
+#include <grpcpp/support/client_interceptor.h>
 
 #include <atomic>
 #include <chrono>
@@ -74,12 +75,12 @@ struct State {
     std::function<void(int nth, api::Snapshot* reply)> onOpenedOrders;
     std::string tokenAccount;
     std::function<void()> onAuthenticate;
-    std::atomic<bool> busySymbols{false};
+    std::atomic<bool> busySymbols{false}, burstSent{false};
     std::atomic<int> connectDelayMs{0}, disconnectDelayMs{0}, failConnects{0}, connectCode{0}, quoteBurst{0};
     std::atomic<long long> lastSequence{0};
     std::string connectDetail;
     std::atomic<bool> realConnections{false};  // a connection opens at the end of Connect, also when the client went away, and Disconnect needs an open one
-    std::atomic<int> connectsCutOff{0};
+    std::atomic<int> connectsCutOff{0}, disconnectsNow{0}, disconnectsMost{0}, disconnectTogether{0};
     std::map<std::string, std::string> live;   // then: the open connections and their accounts
     std::map<std::string, grpc::Status> disconnectFailures;      // by connection id
     std::string failCommandsDetail, streamDetail = "SERVICE_STARTING: wait";
@@ -215,6 +216,14 @@ public:
     grpc::Status Disconnect(grpc::ServerContext* context, const api::Empty* request, api::Empty*) override {
         FAKE_SAW("Disconnect");
         for (int waited = 0; waited < s.disconnectDelayMs && !s.stopping && !context->IsCancelled(); waited += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (s.disconnectTogether > 0) {  // holds every Disconnect until so many are here
+            const int now = ++s.disconnectsNow;
+            for (int most = s.disconnectsMost; most < now && !s.disconnectsMost.compare_exchange_weak(most, now);) {
+            }
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            while (s.disconnectsMost < s.disconnectTogether && std::chrono::steady_clock::now() < until && !s.stopping) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            --s.disconnectsNow;
+        }
         std::lock_guard<std::mutex> lock(s.mutex);
         const auto id = context->client_metadata().find("id");  // of this call: several may run at the same time
         if (id == context->client_metadata().end()) return grpc::Status::OK;
@@ -400,6 +409,7 @@ public:
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
+            s.burstSent = true;
             while (!context->IsCancelled() && !s.stopping) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             return grpc::Status::OK;
         }
@@ -486,6 +496,37 @@ public:
         options.id = id;
         arguments.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
         return sdk::TestAccess::account(options, grpc::CreateCustomChannel(address(), grpc::InsecureChannelCredentials(), arguments));
+    }
+
+    /// Runs `hook` on the thread of the call, at two exact moments: before the request leaves ("before"), and when the answer is there but not handed over yet ("after").
+    using Moment = std::function<void(const std::string& method, const std::string& when)>;
+    std::unique_ptr<sdk::TradeLockerAccount> watched(Moment hook) const {
+        struct Watch final : grpc::experimental::Interceptor {
+            Watch(std::string method, Moment hook) : method_(std::move(method)), hook_(std::move(hook)) {}
+            void Intercept(grpc::experimental::InterceptorBatchMethods* methods) override {
+                if (methods->QueryInterceptionHookPoint(grpc::experimental::InterceptionHookPoints::PRE_SEND_INITIAL_METADATA)) hook_(method_, "before");
+                if (methods->QueryInterceptionHookPoint(grpc::experimental::InterceptionHookPoints::POST_RECV_STATUS)) hook_(method_, "after");
+                methods->Proceed();
+            }
+            std::string method_;
+            Moment hook_;
+        };
+        struct Factory final : grpc::experimental::ClientInterceptorFactoryInterface {
+            explicit Factory(Moment hook) : hook_(std::move(hook)) {}
+            grpc::experimental::Interceptor* CreateClientInterceptor(grpc::experimental::ClientRpcInfo* info) override {
+                const std::string path = info->method();
+                return new Watch(path.substr(path.rfind('/') + 1), hook_);
+            }
+            Moment hook_;
+        };
+        std::vector<std::unique_ptr<grpc::experimental::ClientInterceptorFactoryInterface>> factories;
+        factories.push_back(std::make_unique<Factory>(std::move(hook)));
+        sdk::Options options;
+        options.apiKey = "key-1";
+        auto arguments = sdk::TestAccess::channelArguments();
+        arguments.SetInt(GRPC_ARG_USE_LOCAL_SUBCHANNEL_POOL, 1);
+        return sdk::TestAccess::account(
+            options, grpc::experimental::CreateCustomChannelWithInterceptors(address(), grpc::InsecureChannelCredentials(), arguments, std::move(factories)));
     }
 
     sdk::TradeLockerAccount& account() { return *account_owner; }

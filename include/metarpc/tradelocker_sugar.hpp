@@ -59,7 +59,8 @@ struct CloseResult {
     bool outcomeUnknown = false;
 };
 
-/// closeAll() was stopped by the caller after it had begun. results() holds everything it did.
+/// closeAll() was stopped by the caller after it had sent something. results() holds everything it did.
+/// clientRequestId() names a close that nobody knows the end of (lost, EXECUTION_UNKNOWN, or not final yet) when there is one, else the last close that was sent.
 class CloseAllStopped : public TradeOutcomeUnknown {
 public:
     CloseAllStopped(const TradeOutcomeUnknown& why, std::vector<CloseResult> results)

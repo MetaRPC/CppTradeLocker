@@ -1664,6 +1664,240 @@ TEST(stopping_close_all_keeps_every_result_and_sends_nothing_more) {
     EXPECT_EQ(1, f.s.count("PositionClose"));
 }
 
+// ---------------------------------------------------------------- a stop after an unclear answer is "unknown". No timers: the stop comes at an exact moment
+
+namespace {
+
+/// Every kind of answer to a trade.
+struct Kind {
+    const char* name;
+    int state;     ///< of the command
+    int code;      ///< a gRPC status instead of a command
+    bool settled;  ///< nothing about this trade is open any more
+    bool ends;     ///< closeAll() stops after it by itself
+};
+const Kind KINDS[] = {{"accepted", api::ACCEPTED, 0, false, false},       {"dispatching", api::DISPATCHING, 0, false, false},
+                      {"submitted", api::SUBMITTED, 0, false, false},     {"execution unknown", api::EXECUTION_UNKNOWN, 0, false, true},
+                      {"lost", 0, grpc::StatusCode::UNAVAILABLE, false, true}, {"completed", api::COMPLETED, 0, true, false},
+                      {"rejected", api::REJECTED, 0, true, false},        {"expired", api::EXPIRED_BEFORE_DISPATCH, 0, true, false},
+                      {"refused", 0, grpc::StatusCode::FAILED_PRECONDITION, true, false}};
+
+grpc::Status answerOf(const Kind& kind, api::Command* reply) {
+    if (kind.code != 0) return failure(kind.code, kind.code == grpc::StatusCode::UNAVAILABLE ? "" : "MARKET_CLOSED: later");
+    reply->set_state(static_cast<api::CommandState>(kind.state));
+    return grpc::Status::OK;
+}
+
+}  // namespace
+
+TEST(close_all_stopped_after_an_unclear_answer_names_that_close) {
+    for (const bool closing : {false, true}) {
+        for (const Kind& kind : KINDS) {
+            Fake f;
+            f.s.onTrade = [&kind](const std::string&, int nth, api::Command* reply) {  // the first close gets this answer, the others are completed
+                if (nth == 1) return answerOf(kind, reply);
+                reply->set_state(api::COMPLETED);
+                return grpc::Status::OK;
+            };
+            sdk::CancellationToken cancel;
+            sdk::TradeLockerAccount* account = nullptr;
+            const int stopAfter = kind.ends ? 1 : 2;
+            int answers = 0;
+            const auto a = f.watched([&](const std::string& method, const std::string& when) {
+                if (method != "PositionClose" || when != "after" || ++answers != stopAfter) return;
+                if (closing) {
+                    account->close();
+                } else {
+                    cancel.cancel();
+                }
+            });
+            account = a.get();
+            sdk::TradeLockerSugar sugar(*a);
+            const auto e = THROWN(sdk::CloseAllStopped, sugar.closeAll(std::nullopt, cancel));
+            EXPECT_EQ(std::string("TRADE_OUTCOME_UNKNOWN"), e.code());
+            EXPECT_EQ(std::size_t(3), e.results().size());
+            EXPECT_EQ(stopAfter, f.s.count("PositionClose"));
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto& one = e.results()[i];
+                const bool wasSent = static_cast<int>(i) < stopAfter;
+                EXPECT(one.attempted == wasSent && one.clientRequestId.empty() != wasSent && !one.positionId.empty());
+                EXPECT((one.command || one.error) == wasSent);
+            }
+            if (!kind.settled) {
+                EXPECT_EQ(e.results()[0].clientRequestId, e.clientRequestId());  // not the last one: that one is done
+            } else {
+                EXPECT_EQ(e.results()[1].clientRequestId, e.clientRequestId());
+            }
+        }
+    }
+}
+
+TEST(close_all_prefers_an_unknown_close_to_one_that_is_only_not_final) {
+    Fake f;
+    f.s.onTrade = [](const std::string&, int nth, api::Command* reply) {
+        reply->set_state(api::SUBMITTED);
+        return nth == 1 ? grpc::Status::OK : grpc::Status(grpc::StatusCode::UNAVAILABLE, "");  // the answer of the second one is lost
+    };
+    sdk::CancellationToken cancel;
+    int answers = 0;
+    const auto a = f.watched([&](const std::string& method, const std::string& when) {
+        if (method == "PositionClose" && when == "after" && ++answers == 2) cancel.cancel();
+    });
+    sdk::TradeLockerSugar sugar(*a);
+    const auto e = THROWN(sdk::CloseAllStopped, sugar.closeAll(std::nullopt, cancel));
+    EXPECT_EQ(e.results()[1].clientRequestId, e.clientRequestId());
+    EXPECT(e.results()[1].outcomeUnknown);
+}
+
+TEST(close_all_stopped_before_anything_was_sent_is_a_plain_error) {
+    for (const bool closing : {false, true}) {
+        for (const std::string moment : {"before the list", "while the list is read", "after the list"}) {
+            Fake f;
+            sdk::CancellationToken cancel;
+            sdk::TradeLockerAccount* account = nullptr;
+            const auto stop = [&] {
+                if (closing) {
+                    account->close();
+                } else {
+                    cancel.cancel();
+                }
+            };
+            const auto a = f.watched([&](const std::string& method, const std::string& when) {
+                if (method != "OpenedOrders") return;
+                if (moment == "while the list is read" && when == "before") stop();
+                if (moment == "after the list" && when == "after") stop();
+            });
+            account = a.get();
+            sdk::TradeLockerSugar sugar(*a);
+            if (moment == "before the list") stop();
+            const auto e = THROWN(ApiException, sugar.closeAll(std::nullopt, cancel));
+            EXPECT_EQ(closing ? "CLIENT_CLOSED" : "CANCELLED", e.code());  // never TRADE_OUTCOME_UNKNOWN
+            EXPECT_EQ("", e.clientRequestId());
+            EXPECT_EQ(0, f.s.count("PositionClose"));
+        }
+    }
+}
+
+TEST(close_all_cut_by_the_stop_during_a_close_is_unknown) {
+    for (const bool closing : {false, true}) {
+        for (const std::string moment : {"before it leaves", "at the server"}) {
+            for (const int which : {1, 2, 3}) {
+                Fake f;
+                sdk::CancellationToken cancel;
+                sdk::TradeLockerAccount* account = nullptr;
+                const auto stop = [&] {
+                    if (closing) {
+                        account->close();
+                    } else {
+                        cancel.cancel();
+                    }
+                };
+                f.s.onTrade = [&](const std::string&, int nth, api::Command* reply) {
+                    if (moment == "at the server" && nth == which) stop();  // the answer is on its way
+                    reply->set_state(api::COMPLETED);
+                    return grpc::Status::OK;
+                };
+                int begun = 0;
+                const auto a = f.watched([&](const std::string& method, const std::string& when) {
+                    if (method == "PositionClose" && when == "before" && ++begun == which && moment == "before it leaves") stop();
+                });
+                account = a.get();
+                sdk::TradeLockerSugar sugar(*a);
+                const auto e = THROWN(sdk::CloseAllStopped, sugar.closeAll(std::nullopt, cancel));
+                const auto& cut = e.results()[static_cast<std::size_t>(which - 1)];
+                EXPECT_EQ(cut.clientRequestId, e.clientRequestId());
+                EXPECT(cut.attempted && (cut.outcomeUnknown || cut.command));
+                if (moment == "before it leaves") EXPECT(cut.outcomeUnknown);
+                for (std::size_t i = 0; i < 3; ++i) EXPECT(e.results()[i].attempted == (static_cast<int>(i) < which));
+                EXPECT(f.s.count("PositionClose") <= which);
+            }
+        }
+    }
+}
+
+TEST(close_all_stopped_after_the_last_close_keeps_every_result) {
+    for (const bool settled : {true, false}) {
+        Fake f;
+        f.s.onTrade = [settled](const std::string&, int nth, api::Command* reply) {
+            reply->set_state(settled || nth != 2 ? api::COMPLETED : api::SUBMITTED);
+            return grpc::Status::OK;
+        };
+        sdk::CancellationToken cancel;
+        int answers = 0;
+        const auto a = f.watched([&](const std::string& method, const std::string& when) {
+            if (method == "PositionClose" && when == "after" && ++answers == 3) cancel.cancel();
+        });
+        sdk::TradeLockerSugar sugar(*a);
+        const auto e = THROWN(sdk::CloseAllStopped, sugar.closeAll(std::nullopt, cancel));
+        for (const auto& one : e.results()) EXPECT(one.command.has_value());
+        EXPECT_EQ(e.results()[settled ? 2 : 1].clientRequestId, e.clientRequestId());
+        EXPECT_EQ(3, f.s.count("PositionClose"));
+    }
+}
+
+TEST(a_market_order_stopped_after_any_answer_is_unknown) {
+    for (const bool closing : {false, true}) {
+        for (const Kind& kind : KINDS) {
+            Fake f;
+            f.s.onTrade = [&kind](const std::string&, int, api::Command* reply) { return answerOf(kind, reply); };
+            sdk::TradeOptions options;
+            options.clientRequestId = "my-request-1";
+            sdk::TradeLockerAccount* account = nullptr;
+            const auto a = f.watched([&](const std::string& method, const std::string& when) {
+                if (method != "OrderSend" || when != "after") return;
+                if (closing) {
+                    account->close();
+                } else {
+                    options.cancel.cancel();
+                }
+            });
+            account = a.get();
+            sdk::TradeLockerSugar sugar(*a);
+            if (std::string(kind.name) == "refused") {  // final: the plain refusal
+                EXPECT_EQ("MARKET_CLOSED", THROWN(ApiException, sugar.buyMarketAndWait("EURUSD", 1, options)).code());
+            } else {
+                const auto e = THROWN(sdk::MarketStopped, sugar.buyMarketAndWait("EURUSD", 1, options));
+                EXPECT_EQ("TRADE_OUTCOME_UNKNOWN", e.code());
+                EXPECT_EQ("my-request-1", e.clientRequestId());
+                EXPECT_EQ("OrderSend", e.operation());
+                if (kind.code == 0) EXPECT_EQ(kind.state, static_cast<int>(e.result().command.state()));
+                EXPECT(!e.result().position && !e.result().filled);
+            }
+            EXPECT_EQ(1, f.s.count("OrderSend"));
+        }
+    }
+}
+
+TEST(a_market_order_stopped_before_it_leaves) {
+    for (const bool closing : {false, true}) {
+        for (const std::string moment : {"symbols", "list", "order"}) {
+            Fake f;
+            sdk::TradeOptions options;
+            options.clientRequestId = "my-request-1";
+            sdk::TradeLockerAccount* account = nullptr;
+            const auto a = f.watched([&](const std::string& method, const std::string& when) {
+                const bool now = moment == "symbols" ? method == "Symbols" && when == "after" : moment == "list" ? method == "OpenedOrders" && when == "after" : method == "OrderSend" && when == "before";
+                if (!now) return;
+                if (closing) {
+                    account->close();
+                } else {
+                    options.cancel.cancel();
+                }
+            });
+            account = a.get();
+            sdk::TradeLockerSugar sugar(*a);
+            if (moment == "order") {  // it was on its way: nobody knows whether it arrived
+                const auto e = THROWN(sdk::MarketStopped, sugar.buyMarketAndWait("EURUSD", 1, options));
+                EXPECT_EQ("my-request-1", e.clientRequestId());
+            } else {  // nothing was sent
+                const auto e = THROWN(ApiException, sugar.buyMarketAndWait("EURUSD", 1, options));
+                EXPECT_EQ(closing ? "CLIENT_CLOSED" : "CANCELLED", e.code());
+                EXPECT_EQ(0, f.s.count("OrderSend"));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- version 3: accounts that add orders to one position
 
 TEST(market_and_wait_tells_a_new_position_from_an_older_one) {
@@ -1950,14 +2184,17 @@ TEST(a_slow_handler_gets_the_newest_list) {
             behind.push_back(f.s.lastSequence - static_cast<long long>(e.sequence()));
         }
         ++events;
-        std::this_thread::sleep_for(milliseconds(400));
+        const long long from = f.s.lastSequence;
+        mini::until([&] { return f.s.lastSequence >= from + 40; });  // 40 events come during each pause
+        std::this_thread::sleep_for(milliseconds(100));
     };
     auto stream = f.account().onAccount(handlers);
-    EXPECT(mini::until([&] { return events >= 4; }));
+    const auto enough = [&] { return events >= 4; };
+    EXPECT(mini::until(enough) || mini::until(enough) || mini::until(enough) || mini::until(enough));  // 20 seconds on a busy machine
     stream.cancel();
     stream.wait();
-    for (std::size_t i = 1; i < behind.size(); ++i) EXPECT(behind[i] <= 10);  // about 40 events came during each pause
-    EXPECT(f.s.lastSequence > 60);
+    EXPECT(f.s.lastSequence > 100);
+    for (std::size_t i = 2; i < behind.size(); ++i) EXPECT(behind[i] < 40);  // one event after the other would be 80 behind by now
 }
 
 TEST(a_slow_handler_gets_the_newest_price_of_every_symbol) {
@@ -1969,7 +2206,11 @@ TEST(a_slow_handler_gets_the_newest_price_of_every_symbol) {
     handlers.onEvent = [&](const api::StreamEvent& e) {
         std::lock_guard<std::mutex> lock(mutex);
         seen.push_back(std::string(e.quote().symbol_id()) + " " + std::string(e.quote().bid().value()));
-        if (seen.size() == 1) std::this_thread::sleep_for(milliseconds(1500));  // all the others come meanwhile
+        if (seen.size() == 1) {  // all the others come meanwhile
+            for (int i = 0; i < 6 && !mini::until([&] { return f.s.burstSent.load(); }); ++i) {
+            }
+            std::this_thread::sleep_for(milliseconds(1500));
+        }
     };
     auto stream = f.account().onQuotes({"7", "8"}, handlers);
     EXPECT(mini::until([&] {
@@ -2123,10 +2364,9 @@ TEST(disconnect_all_also_closes_a_fixed_id_that_was_never_connected_here) {
 TEST(disconnect_all_closes_every_connection_at_the_same_time) {
     Fake f;
     for (const char* id : {"42", "43", "44", "45"}) f.account().connect(id, "grant-1");
-    f.s.disconnectDelayMs = 1500;
-    const auto before = std::chrono::steady_clock::now();
+    f.s.disconnectTogether = 4;  // the fake answers when all four are there
     EXPECT(f.account().disconnectAll().empty());
-    EXPECT(std::chrono::steady_clock::now() - before < milliseconds(4000));  // one after the other would take 6 seconds
+    EXPECT_EQ(4, f.s.disconnectsMost.load());
     EXPECT_EQ(4, f.s.count("Disconnect"));
 }
 

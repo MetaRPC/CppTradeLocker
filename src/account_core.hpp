@@ -293,6 +293,7 @@ struct AccountCore : std::enable_shared_from_this<AccountCore> {
             Reply reply;
             const grpc::Status status = call(stub, method, request, reply, *pinned.connectionId, pinned);
             if (status.ok()) return reply;
+            if (status.error_code() == grpc::StatusCode::CANCELLED) requireOpen();  // close() cut it off: say so
             if (status.error_code() != grpc::StatusCode::UNAVAILABLE || attempt >= READ_TRIES) throw errorOf(status);
             if (pause(std::chrono::milliseconds(250 * attempt), options.cancel)) {
                 requireOpen();

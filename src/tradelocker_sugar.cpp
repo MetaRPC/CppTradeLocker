@@ -32,6 +32,9 @@ std::optional<Decimal> sizeOf(const api::Position& position) {
     }
 }
 
+/// The service will not change this answer any more.
+bool isSettled(api::CommandState state) { return state == api::COMPLETED || state == api::REJECTED || state == api::EXPIRED_BEFORE_DISPATCH; }
+
 /// True when a position is smaller than it was, or on the other side.
 bool isLess(const api::Position& now, const api::Position& before) {
     if (now.side() != before.side()) return true;
@@ -263,23 +266,31 @@ std::vector<CloseResult> TradeLockerSugar::closeAll(const std::optional<std::str
         one.positionId = std::string(position.id());
         results.push_back(one);
     }
-    std::string lastId;
-    // A stop of the caller is never swallowed by a normal return.
+    std::vector<char> sent(results.size(), 0);
+    const auto isStopped = [&] { return core->closing.cancelled() || options.cancel.cancelled(); };
+    // A stop of the caller is never swallowed by a normal return. The error names a close that nobody knows the end of, when there is one.
     const auto checkStop = [&] {
         const bool closed = core->closing.cancelled();
         if (!closed && !options.cancel.cancelled()) return;
         const char* why = closed ? "the account object was closed" : "stopped by the caller";
-        if (lastId.empty()) throw ApiException(closed ? "CLIENT_CLOSED" : "CANCELLED", std::string(why) + ". Nothing was sent.", StatusCode::CANCELLED, {}, *call.connectionId);
-        throw CloseAllStopped(TradeOutcomeUnknown("PositionClose", lastId, StatusCode::CANCELLED, why, *call.connectionId), results);
+        const CloseResult *last = nullptr, *notFinal = nullptr, *unknown = nullptr;
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            if (!sent[i]) continue;
+            last = &results[i];
+            if (last->command && !isSettled(last->command->state())) notFinal = last;
+            if (last->outcomeUnknown) unknown = last;
+        }
+        if (!last) throw ApiException(closed ? "CLIENT_CLOSED" : "CANCELLED", std::string(why) + ". Nothing was sent.", StatusCode::CANCELLED, {}, *call.connectionId);
+        const CloseResult* named = unknown ? unknown : notFinal ? notFinal : last;
+        throw CloseAllStopped(TradeOutcomeUnknown("PositionClose", named->clientRequestId, StatusCode::CANCELLED, why, *call.connectionId), results);
     };
     for (std::size_t i = 0; i < open.size(); ++i) {
-        checkStop();
         CloseResult& one = results[i];
         TradeOptions trade;
         trade.connectionId = call.connectionId;
         trade.pinnedAccount = call.pinnedAccount;
         trade.cancel = options.cancel;
-        trade.clientRequestId = one.clientRequestId = lastId = newRequestId();
+        trade.clientRequestId = one.clientRequestId = newRequestId();
         one.attempted = true;
         try {
             one.command = closeWith(one.positionId, open[i].quantity(), trade);
@@ -294,7 +305,12 @@ std::vector<CloseResult> TradeLockerSugar::closeAll(const std::optional<std::str
         } catch (const std::exception& error) {  // something inside this program, before the close was sent: the earlier results must not be lost
             one.error = ApiException("INTERNAL", error.what(), StatusCode::INTERNAL, one.clientRequestId, *call.connectionId);
         }
-        checkStop();
+        sent[i] = core->sentOn(*call.connectionId, "PositionClose", one.clientRequestId).has_value();
+        if (!sent[i] && isStopped()) {  // the stop came before this close left
+            one = CloseResult();
+            one.positionId = std::string(open[i].id());
+            break;
+        }
         if (one.outcomeUnknown) break;
     }
     checkStop();

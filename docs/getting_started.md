@@ -88,7 +88,8 @@ try {
     While you wait for the sign-in nothing is open yet, so Ctrl+C may simply end the program. Make `StopOnSignal` after the sign-in, as the examples do.
 
 !!! warning "Closing the window on Windows"
-    Windows ends a program about 5 seconds after its window was closed, whatever it does. `AtWindowClose` in the same file prints your warnings first; then everything is closed at the same time.
+    Windows ends a program about 5 seconds after its window was closed, whatever it does. `AtWindowClose` in the same file prints your warnings first; then the clean-up runs.
+    Send the close of a position before you disconnect, and wait for its answer (the examples wait 2 seconds at most). The service refuses a close that still waits behind another trade when you disconnect.
     What takes longer than about 4 seconds may stay open. Nothing helps against the Task Manager or a power cut.
 
 `connect` fills `account.id()`, the connection id. Every later call sends it. Keep it private.

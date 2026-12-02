@@ -24,7 +24,7 @@ void onceEach(Answer answer) {
         Http2Server server(answer);
         sdk::Options options;
         options.apiKey = "key-1";
-        options.callTimeout = milliseconds(3000);
+        options.callTimeout = milliseconds(20000);  // the answer comes at once; only a busy machine needs longer
         const auto account = sdk::TestAccess::account(options, channel(server.address(), sdk::TestAccess::channelArguments()));
         const auto lost = THROWN(TradeOutcomeUnknown, trade(*account, name));
         EXPECT_EQ(std::string(name), lost.operation());
@@ -154,14 +154,14 @@ TEST(wire_a_redirect_is_never_followed) { onceEach(Answer::Redirect); }
 namespace {
 
 /// Everything that can happen to an answer, also the statuses that look like refusals.
-const Answer BROKEN[] = {Answer::RefuseStream, Answer::ResetStream, Answer::DropConnection, Answer::GoAway, Answer::BadGateway, Answer::GatewayTimeout, Answer::OkWithoutReply,
-                         Answer::UnreadableReply, Answer::ResetCalm, Answer::ResetSecurity, Answer::GoAwayCalm, Answer::Page401, Answer::Page403, Answer::Page404, Answer::Page429,
-                         Answer::NoTrailers, Answer::Redirect, Answer::HugeHeaders};
+#define EVERY_BROKEN_ANSWER(X)                                                                                                              \
+    X(RefuseStream) X(ResetStream) X(DropConnection) X(GoAway) X(BadGateway) X(GatewayTimeout) X(OkWithoutReply) X(UnreadableReply)         \
+    X(ResetCalm) X(ResetSecurity) X(GoAwayCalm) X(Page401) X(Page403) X(Page404) X(Page429) X(NoTrailers) X(Redirect) X(HugeHeaders)
 
 std::unique_ptr<sdk::TradeLockerAccount> accountOn(const Http2Server& server) {
     sdk::Options options;
     options.apiKey = "key-1";
-    options.callTimeout = milliseconds(3000);
+    options.callTimeout = milliseconds(20000);
     return sdk::TestAccess::account(options, channel(server.address(), sdk::TestAccess::channelArguments()));
 }
 
@@ -169,40 +169,59 @@ std::unique_ptr<sdk::TradeLockerAccount> accountOn(const Http2Server& server) {
 
 TEST(wire_a_trade_is_sent_once_when_the_answer_has_too_many_headers) { onceEach(Answer::HugeHeaders); }
 
-TEST(wire_a_connect_whose_answer_the_network_broke_stays_in_the_list) {
-    for (const Answer answer : BROKEN) {
-        Http2Server server(answer);
-        const auto account = accountOn(server);
-        const auto first = THROWN(sdk::ApiException, account->connect("42", "grant-1"));
-        EXPECT_EQ(std::size_t(1), account->connectionIds().size());
-        EXPECT_EQ(first.connectionId(), account->connectionIds()[0]);
-        EXPECT(server.requests() == 1);
-        const auto second = THROWN(sdk::ApiException, account->connect("42", "grant-1"));  // the same id, so that no second connection is opened
-        EXPECT_EQ(first.connectionId(), second.connectionId());
-        EXPECT_EQ(std::size_t(1), account->connectionIds().size());
-    }
+namespace {
+
+/// `count` requests arrive, and no more come after them.
+void exactly(const Http2Server& server, int count) {
+    EXPECT(mini::until([&] { return server.requests() >= count; }));
+    std::this_thread::sleep_for(milliseconds(150));
+    EXPECT_EQ(count, server.requests());
+    EXPECT_EQ(count, server.begun());
 }
 
-TEST(wire_a_broken_answer_to_a_question_never_looks_like_a_refused_order) {
-    for (const Answer answer : BROKEN) {
-        Http2Server server(answer);
-        const auto account = accountOn(server);
-        sdk::TradeLockerService service(*account);
-        sdk::WaitOptions wait;
-        const TradeOutcomeUnknown lost("OrderSend", "request-1", sdk::StatusCode::UNAVAILABLE, "", "some-connection");
-        bool askedAgain = false;
-        for (const int limit : {900, 8000}) {  // the long one only on a busy machine
-            wait.timeout = milliseconds(limit);
-            const int before = server.begun();
-            EXPECT_EQ("request-1", THROWN(TradeOutcomeUnknown, service.resolveOutcome(lost, wait)).clientRequestId());
-            askedAgain = server.begun() >= before + 2;
-            if (askedAgain) break;
-        }
-        EXPECT(askedAgain);
-        wait.timeout = milliseconds(900);
-        THROWN(TradeOutcomeUnknown, service.waitForResult("OrderSend", "request-1", wait));
-    }
+void connectStaysInTheList(Answer answer) {
+    Http2Server server(answer);
+    const auto account = accountOn(server);
+    const auto first = THROWN(sdk::ApiException, account->connect("42", "grant-1"));
+    EXPECT(first.code() != "DEADLINE_EXCEEDED");  // it was this answer, not the time limit
+    EXPECT_EQ(std::size_t(1), account->connectionIds().size());
+    EXPECT_EQ(first.connectionId(), account->connectionIds()[0]);
+    exactly(server, 1);  // a Connect that is sent twice could be billed twice
+    const auto second = THROWN(sdk::ApiException, account->connect("42", "grant-1"));  // the same id, so that no second connection is opened
+    EXPECT_EQ(first.connectionId(), second.connectionId());
+    EXPECT_EQ(std::size_t(1), account->connectionIds().size());
+    exactly(server, 2);
 }
+
+void questionIsNoRefusal(Answer answer) {
+    Http2Server server(answer);
+    const auto account = accountOn(server);
+    sdk::TradeLockerService service(*account);
+    sdk::WaitOptions wait;
+    const TradeOutcomeUnknown lost("OrderSend", "request-1", sdk::StatusCode::UNAVAILABLE, "", "some-connection");
+    bool askedAgain = false;
+    for (const int limit : {900, 8000}) {  // the long one only on a busy machine
+        wait.timeout = milliseconds(limit);
+        const int before = server.begun();
+        EXPECT_EQ("request-1", THROWN(TradeOutcomeUnknown, service.resolveOutcome(lost, wait)).clientRequestId());
+        askedAgain = server.begun() >= before + 2;
+        if (askedAgain) break;
+    }
+    EXPECT(askedAgain);
+    wait.timeout = milliseconds(900);
+    THROWN(TradeOutcomeUnknown, service.waitForResult("OrderSend", "request-1", wait));
+}
+
+}  // namespace
+
+// One test for each answer, so that the 60 seconds of a test are enough on a slow machine too.
+#define CONNECT_STAYS(answer) \
+    TEST(wire_a_connect_whose_answer_the_network_broke_stays_in_the_list_##answer) { connectStaysInTheList(Answer::answer); }
+EVERY_BROKEN_ANSWER(CONNECT_STAYS)
+
+#define QUESTION_IS_NO_REFUSAL(answer) \
+    TEST(wire_a_broken_answer_to_a_question_never_looks_like_a_refused_order_##answer) { questionIsNoRefusal(Answer::answer); }
+EVERY_BROKEN_ANSWER(QUESTION_IS_NO_REFUSAL)
 
 TEST(wire_a_refusal_of_the_service_stays_a_refusal) {
     Fake f;

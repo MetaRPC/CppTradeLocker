@@ -53,6 +53,7 @@ Some accounts keep one position per symbol and add every order to it. Then `Mark
 Give a `CancellationToken` in the options to stop from another thread. Before the order is sent you get an `ApiException` with the code `CANCELLED`.
 After it was sent you always get an exception, never a normal return: `MarketStopped` with `result()`, `CloseAllStopped` with `results()`, `WaitStopped` with `last()`.
 All three are `TradeOutcomeUnknown`, so the request id is never lost.
+`CloseAllStopped` names a close whose end is not known, when there is one. A stop before `closeAll` sent anything gives a plain `ApiException`: `CANCELLED`, or `CLIENT_CLOSED` when you closed the account.
 
 ## closeAll
 

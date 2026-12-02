@@ -72,7 +72,7 @@ Set `-DMETARPC_USE_PKG_CONFIG=ON` to use `pkg-config` only.
 > [stop_on_signal.hpp](examples/stop_on_signal.hpp) turns Ctrl+C into a cancelled token. The examples use it: before the buy they stop, after the buy they try once to close,
 > they disconnect, and they print a warning when a position or a connection may still be open.
 >
-> **Closing the window on Windows:** Windows ends the program after about 5 seconds. The examples print their warnings first, then close and disconnect at the same time.
+> **Closing the window on Windows:** Windows ends the program after about 5 seconds. The examples print their warnings first, then close the position, and disconnect when the close is answered, or 2 seconds after it was sent.
 > What takes longer than about 4 seconds may stay open. Nothing helps against the Task Manager or a power cut: check your account, and disconnect with the connection id.
 
 ## Quick start

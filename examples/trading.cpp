@@ -17,7 +17,7 @@ namespace {
 class OpenWarning {
 public:
     ~OpenWarning() {
-        examples::closeComesFirst() = false;
+        examples::CloseBeforeDisconnect::get().expect(false);
         print();
     }
     void print() {
@@ -30,7 +30,7 @@ public:
     void mayBeOpen(bool open) {
         std::lock_guard<std::mutex> lock(mutex_);
         mayBeOpen_ = open;
-        examples::closeComesFirst() = open;
+        examples::CloseBeforeDisconnect::get().expect(open);
     }
     void position(const std::string& id) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -65,13 +65,21 @@ void print(const char* what, const sdk::TradeCommand& command) {
 
 void print(const char* what, const sdk::ApiException& error) { std::cout << what << ": " << error.code() << " " << error.message() << std::endl; }
 
+/// Sends the close once. When the window was closed, Disconnect waits for its answer.
+sdk::TradeCommand sendClose(sdk::TradeLockerSugar& sugar, const std::string& id, const sdk::Decimal& units) {
+    struct Answered {  // also after an error
+        ~Answered() { examples::CloseBeforeDisconnect::get().answered(); }
+    } answered;
+    examples::CloseBeforeDisconnect::get().sent();
+    return sugar.close(id, units);
+}
+
 /// Sends the close of exactly these units once, waits for the result and looks whether the position is gone. It is not stopped by Ctrl+C.
 void closeOnce(sdk::TradeLockerSugar& sugar, OpenWarning& warning, const sdk::Decimal& units) {
     sdk::TradeLockerService& service = sugar.service();
     const std::string id = warning.id();
     try {
-        examples::closeComesFirst() = false;  // it is sent now
-        print("close", service.waitForResult(sugar.close(id, units)));
+        print("close", service.waitForResult(sendClose(sugar, id, units)));
     } catch (const sdk::TradeOutcomeUnknown& lost) {
         print("close", lost);  // never sent again: first find out what happened
         try {

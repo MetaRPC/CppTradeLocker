@@ -253,8 +253,6 @@ TEST(example_trading_prints_its_warnings_first_when_the_window_is_closed) {
     Fake f;
     simpleBroker(f);
     const auto simple = f.s.onTrade;
-    std::string atOnce;
-    std::ostringstream* shown = nullptr;
     f.s.onTrade = [&, simple](const std::string& operation, int nth, api::Command* reply) {
         if (operation == "PositionModify") {
             std::thread([] { examples::StopOnSignal::windowClosed(); }).detach();
@@ -263,26 +261,80 @@ TEST(example_trading_prints_its_warnings_first_when_the_window_is_closed) {
         if (operation == "PositionClose") std::this_thread::sleep_for(std::chrono::milliseconds(6000));  // longer than Windows waits
         return simple(operation, nth, reply);
     };
-    static_cast<void>(shown);
-    const auto began = std::chrono::steady_clock::now();
-    auto disconnected = std::async(std::launch::async, [&] {
-        mini::until([&] { return f.s.count("PositionModify") == 1; });
+    auto after = std::async(std::launch::async, [&] {  // how long after the close the Disconnect came
+        mini::until([&] { return f.s.count("PositionClose") == 1; });
         const auto from = std::chrono::steady_clock::now();
-        return mini::until([&] { return f.s.count("Disconnect") >= 1 && f.s.count("PositionClose") == 1; }) && std::chrono::steady_clock::now() - from < std::chrono::milliseconds(4000);
+        mini::until([&] { return f.s.count("Disconnect") >= 1; });
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
     });
     whole(f, trading, "1001");
-    EXPECT(disconnected.get());  // the Disconnect did not wait for the slow close, and the close was sent
+    const auto waited = after.get();
+    EXPECT(waited >= 1700 && waited < 3500);  // 2 seconds after the close was sent, although it was not answered
     const auto window = wholeText.find("The window was closed"), position = wholeText.find(STILL_OPEN), connection = wholeText.find("may stay open and billed");
     EXPECT(position != std::string::npos && window != std::string::npos && connection != std::string::npos);
-    EXPECT(std::chrono::steady_clock::now() - began < std::chrono::seconds(60));
     EXPECT_EQ(1, f.s.count("PositionClose"));
-    EXPECT(f.s.log.size() > 2);
-    std::size_t close = 0, disconnect = 0;
-    for (std::size_t i = 0; i < f.s.log.size(); ++i) {
-        if (f.s.log[i].first == "PositionClose") close = i;
-        if (f.s.log[i].first == "Disconnect" && disconnect == 0) disconnect = i;
+}
+
+TEST(example_trading_a_closed_window_never_lets_disconnect_overtake_the_close) {
+    for (const int slow : {0, 1200}) {  // the close waits behind a slow trade, as in the real service
+        Fake f;
+        simpleBroker(f);
+        const auto simple = f.s.onTrade;
+        std::mutex oneAtATime;
+        std::atomic<bool> refused{false}, overtaken{false};
+        f.s.onTrade = [&, simple](const std::string& operation, int nth, api::Command* reply) {
+            if (operation == "PositionModify") {
+                std::lock_guard<std::mutex> lock(oneAtATime);
+                std::thread([] { examples::StopOnSignal::windowClosed(); }).detach();
+                std::this_thread::sleep_for(std::chrono::milliseconds(300 + slow));  // goes on although the client has given up
+                return simple(operation, nth, reply);
+            }
+            std::lock_guard<std::mutex> lock(oneAtATime);
+            if (operation == "PositionClose") {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                overtaken = f.s.count("Disconnect") > 0;
+                if (overtaken) {
+                    refused = true;
+                    return failure(grpc::StatusCode::NOT_FOUND, "TERMINAL_INSTANCE_NOT_FOUND: gone");
+                }
+            }
+            return simple(operation, nth, reply);
+        };
+        const auto began = std::chrono::steady_clock::now();
+        whole(f, trading, "1001");
+        EXPECT(!overtaken && !refused);
+        EXPECT(f.s.positions.empty());
+        EXPECT_EQ(1, f.s.count("PositionClose"));
+        EXPECT(f.s.count("Disconnect") >= 1);
+        EXPECT(std::chrono::steady_clock::now() - began < std::chrono::seconds(15));
+        EXPECT(wholeText.find(STILL_OPEN) < wholeText.find("close: "));
     }
-    EXPECT(close < disconnect);  // in this order, but without waiting
+}
+
+TEST(disconnect_waits_for_the_close_but_not_for_ever) {
+    auto& order = examples::CloseBeforeDisconnect::get();
+    const auto waited = [&order] {
+        const auto from = std::chrono::steady_clock::now();
+        order.wait();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+    };
+    order.expect(false);
+    EXPECT(waited() < 300);  // nothing to close
+    order.expect(true);
+    const auto notSent = waited();
+    EXPECT(notSent >= 1400 && notSent < 2500);
+    order.sent();
+    const auto notAnswered = waited();
+    EXPECT(notAnswered >= 1900 && notAnswered < 3000);
+    order.sent();
+    auto later = std::async(std::launch::async, [&order] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        order.answered();
+    });
+    const auto answered = waited();
+    EXPECT(answered >= 400 && answered < 1500);
+    EXPECT(waited() < 300);
+    order.expect(false);
 }
 
 TEST(at_window_close_prints_before_it_acts_and_forgets_what_is_over) {
@@ -331,8 +383,14 @@ TEST(example_trading_stopped_after_the_buy_closes_once) {
         const auto simple = f.s.onTrade;
         sdk::CancellationToken stop;
         f.s.onTrade = [&, simple](const std::string& operation, int nth, api::Command* reply) {
-            if (operation == when) stop.cancel();
-            return simple(operation, nth, reply);
+            if (operation == "OrderSend") f.s.commandState = api::DISPATCHING;  // as the real service: not completed before it has the position
+            if (operation == when) {
+                stop.cancel();
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));  // the example asks while the order is still on its way
+            }
+            const auto status = simple(operation, nth, reply);
+            f.s.commandState = api::COMPLETED;
+            return status;
         };
         const auto text = run(f, trading, stop);
         EXPECT(has(text, "is closed") && !has(text, "WARNING"));
