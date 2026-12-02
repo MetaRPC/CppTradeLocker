@@ -1,0 +1,63 @@
+name: Test & Validate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # The gRPC stubs are generated at build time by the runner's own protoc from proto/tradelocker.proto,
+    # so they match whatever libprotobuf the image ships. No version pin is needed.
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install protobuf and gRPC
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libprotobuf-dev protobuf-compiler libgrpc++-dev protobuf-compiler-grpc pkg-config cmake ninja-build
+
+    - name: Configure CMake
+      run: cmake -G Ninja -B build -S .
+
+    - name: Build
+      run: cmake --build build --parallel
+
+    - name: Run Tests
+      run: ctest --test-dir build --output-on-failure
+
+    - name: Build a project that uses the library
+      run: |
+        mkdir consumer
+        cat > consumer/CMakeLists.txt <<'EOF'
+        cmake_minimum_required(VERSION 3.24)
+        project(consumer CXX)
+        add_subdirectory(.. sdk)
+        add_executable(consumer main.cpp)
+        target_link_libraries(consumer PRIVATE metarpc::cpptradelocker)
+        EOF
+        cat > consumer/main.cpp <<'EOF'
+        #include <metarpc/tradelocker.hpp>
+        int main() { metarpc::tradelocker::TradeLockerAccount account; return account.apiKey().empty(); }
+        EOF
+        cmake -G Ninja -S consumer -B build-consumer
+        cmake --build build-consumer --parallel
+        ./build-consumer/consumer
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.11'
+
+    - name: Install MkDocs
+      run: pip install mkdocs==1.6.1 mkdocs-material==9.7.7 pymdown-extensions==10.16.1
+
+    - name: Validate Docs Build
+      run: mkdocs build --strict

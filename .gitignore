@@ -1,0 +1,16 @@
+build*/
+bin/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+site/
+*.log
+*.bak
+
+.cache/
+.vscode/
+.idea/
+.env
