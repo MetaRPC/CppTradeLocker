@@ -8,7 +8,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -24,6 +26,7 @@ using std::chrono::milliseconds;
 constexpr int MAX_MESSAGE_BYTES = 100 * 1024 * 1024;
 constexpr int MAX_ROWS = 1000;
 constexpr std::size_t MAX_QUOTE_SYMBOLS = 20;
+constexpr milliseconds DISCONNECT_LIMIT{10000};
 constexpr milliseconds FIRST_STREAM_WAIT{500};
 constexpr milliseconds LONGEST_STREAM_WAIT{10000};
 
@@ -203,30 +206,46 @@ ApiException errorOf(const grpc::Status& status, const std::string& clientReques
 
 ApiException closedError() { return ApiException("CLIENT_CLOSED", "This account object is closed.", StatusCode::CANCELLED); }
 
-std::string AccountCore::connectionFor(const CallOptions& options) const {
-    const std::string id = options.connectionId ? *options.connectionId : currentId();
-    if (!isPrintable(id)) throw std::invalid_argument("the connection id is not valid");
-    return id;
+void needTime(milliseconds time, const char* name) {
+    if (time <= milliseconds(0) || time > LONGEST_WAIT) throw std::invalid_argument(std::string(name) + " must be more than zero and at most 24 hours");
+}
+
+CallOptions AccountCore::pin(const CallOptions& options) const {
+    if (options.pinnedAccount) return options;
+    CallOptions pinned = options;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!pinned.connectionId) pinned.connectionId = id;
+    if (!isPrintable(*pinned.connectionId)) throw std::invalid_argument("the connection id is not valid");
+    const auto found = identities.find(*pinned.connectionId);
+    pinned.pinnedAccount = std::make_shared<const std::string>(found == identities.end() ? std::string() : found->second.account);
+    return pinned;
 }
 
 // ---------------------------------------------------------------- trades
 
 template <class Request>
-api::Command AccountCore::trade(const char* operation, grpc::Status (api::TradingHelper::Stub::*method)(grpc::ClientContext*, const Request&, api::Command*),
+TradeCommand AccountCore::trade(const char* operation, grpc::Status (api::TradingHelper::Stub::*method)(grpc::ClientContext*, const Request&, api::Command*),
                                 Request request, const CallOptions& options, bool resting) const {
     const std::string clientRequestId = requestId(std::string(request.client_request_id()));
     request.set_client_request_id(clientRequestId);
-    const std::string connection = connectionFor(options);
+    const CallOptions pinned = pin(options);
+    const std::string connection = *pinned.connectionId;
     if (closing.cancelled()) throw ApiException("CLIENT_CLOSED", "This account object is closed. Nothing was sent.", StatusCode::CANCELLED, clientRequestId, connection);
     if (options.cancel.cancelled()) {
         throw ApiException("CANCELLED", "The trade was cancelled before it was sent. Nothing was sent.", StatusCode::CANCELLED, clientRequestId, connection);
     }
+    try {
+        requireSameAccount(pinned);
+    } catch (const ApiException& error) {
+        throw ApiException(error.code(), error.message(), error.statusCode(), clientRequestId, connection);
+    }
+    needTime(options.timeout.value_or(timeout()), "the timeout of the call");
     remember(operation, clientRequestId, connection, resting);
     api::Command reply;
     grpc::Status status;
     // From here on the request may be on its way. Whatever goes wrong, it is never sent again.
     try {
-        status = call(*trading, method, request, reply, connection, options);
+        status = call(*trading, method, request, reply, connection, pinned);
     } catch (const std::exception& error) {
         throw TradeOutcomeUnknown(operation, clientRequestId, StatusCode::UNKNOWN, error.what(), connection);
     } catch (...) {
@@ -234,7 +253,7 @@ api::Command AccountCore::trade(const char* operation, grpc::Status (api::Tradin
     }
     if (status.ok()) {
         if (reply.ByteSizeLong() == 0) throw TradeOutcomeUnknown(operation, clientRequestId, StatusCode::UNKNOWN, "the answer held no command", connection);
-        return reply;
+        return TradeCommand(std::move(reply), connection);
     }
     if (isRefusal(status)) throw errorOf(status, clientRequestId, connection);
     throw TradeOutcomeUnknown(operation, clientRequestId, codeOf(status), status.error_message(), connection);
@@ -246,24 +265,35 @@ struct Stream::State {
     using Opener = std::function<std::unique_ptr<grpc::ClientReader<api::StreamEvent>>(AccountCore&, grpc::ClientContext&)>;
     using Clock = std::chrono::steady_clock;
 
+    /// Something for the handlers: an event, or the news that the stream subscribes again.
+    struct Item {
+        std::string key;  ///< a newer item with the same key takes the place of an older one
+        api::StreamEvent event;
+        std::optional<StreamReconnect> again;
+    };
+
     std::shared_ptr<AccountCore> core;
-    std::string name, connection;
+    std::string name;
+    CallOptions pinned;
     StreamHandlers handlers;
     Opener open;
     CancellationToken stop;
     std::atomic<int> reconnects{0};
     std::mutex mutex;
     std::condition_variable changed;
-    bool ended = false;
+    std::deque<Item> waitingItems;
+    bool readerDone = false, ended = false;
     std::exception_ptr error;
     grpc::ClientContext* current = nullptr;  // while the stream waits for an event
     Clock::time_point waitingSince;
     bool silent = false;
-    std::thread thread, watchdog;
+    std::thread reader, deliverer, watchdog;
 
     bool stopped() const { return stop.cancelled() || core->closing.cancelled(); }
 
-    void run() {
+    // ------------------------------------------------------------ the three threads
+
+    void runReader() {
         std::exception_ptr failure;
         try {
             read();
@@ -271,21 +301,77 @@ struct Stream::State {
             failure = std::current_exception();
         }
         std::lock_guard<std::mutex> lock(mutex);
+        readerDone = true;
+        if (failure && !error) error = failure;
+        changed.notify_all();
+    }
+
+    /// Calls the handlers. Events that came while a handler was busy are there already, the newest of each kind.
+    void runDeliverer() {
+        for (;;) {
+            Item item;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [this] { return readerDone || !waitingItems.empty(); });
+                if (waitingItems.empty()) break;
+                item = std::move(waitingItems.front());
+                waitingItems.pop_front();
+            }
+            if (stopped()) continue;  // what is left is not delivered any more
+            if (item.again) {
+                try {
+                    handlers.onReconnect(*item.again);
+                } catch (...) {
+                    // A handler that fails must not end the stream.
+                }
+                continue;
+            }
+            try {
+                handlers.onEvent(item.event);
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!error) error = std::current_exception();
+                }
+                stop.cancel();
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
         ended = true;
-        error = failure;
         changed.notify_all();
     }
 
     /// Drops a stream that got no event for too long: its link is dead although nobody closed it.
-    void watch() {
+    void runWatchdog() {
         const milliseconds step = std::max(milliseconds(10), std::min(milliseconds(1000), core->streamSilence / 4));
         std::unique_lock<std::mutex> lock(mutex);
-        while (!changed.wait_for(lock, step, [this] { return ended; })) {
+        while (!readerDone) {
+            changed.wait_for(lock, step, [this] { return readerDone; });
             if (current && !silent && Clock::now() - waitingSince > core->streamSilence) {
                 silent = true;
                 current->TryCancel();
             }
         }
+    }
+
+    // ------------------------------------------------------------ reading
+
+    void put(Item item) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto old = waitingItems.begin(); old != waitingItems.end(); ++old) {
+            if (old->key != item.key) continue;
+            waitingItems.erase(old);
+            break;
+        }
+        waitingItems.push_back(std::move(item));
+        changed.notify_all();
+    }
+
+    static std::string keyOf(const api::StreamEvent& event) {
+        if (event.has_quote()) return "quote " + std::string(event.quote().symbol_id());
+        if (event.has_snapshot()) return "snapshot";
+        if (event.has_account()) return "account";
+        return "kind " + std::string(event.kind());
     }
 
     void waiting(grpc::ClientContext* context) {
@@ -299,10 +385,9 @@ struct Stream::State {
         return std::exchange(silent, false);
     }
 
-    /// The next event. The time is watched only while the stream waits for the network, not while a handler runs.
-    bool next(grpc::ClientReader<api::StreamEvent>& reader, grpc::ClientContext& context, api::StreamEvent& event) {
+    bool next(grpc::ClientReader<api::StreamEvent>& source, grpc::ClientContext& context, api::StreamEvent& event) {
         waiting(&context);
-        const bool more = reader.Read(&event);
+        const bool more = source.Read(&event);
         waiting(nullptr);
         return more;
     }
@@ -311,26 +396,27 @@ struct Stream::State {
         CancelHook onClose(core->closing, [this] { stop.cancel(); });
         milliseconds wait = FIRST_STREAM_WAIT;
         while (!stopped()) {
+            if (core->isUndecided(pinned)) {  // a Connect with this id is on its way: wait for its result
+                stop.waitFor(milliseconds(50));
+                continue;
+            }
+            core->requireSameAccount(pinned);  // the id may be used for another account by now
             grpc::ClientContext context;
-            core->addHeaders(context, connection);
+            core->addHeaders(context, *pinned.connectionId);
             CancelHook onStop(stop, [&context] { context.TryCancel(); });
-            const auto reader = open(*core, context);
+            const auto source = open(*core, context);
             api::StreamEvent event;
-            while (next(*reader, context, event)) {
+            while (next(*source, context, event)) {
                 if (stopped()) break;
+                core->requireSameAccountOr(pinned, [&] { end(context, *source); });
                 wait = FIRST_STREAM_WAIT;
-                try {
-                    handlers.onEvent(event);
-                } catch (...) {
-                    end(context, *reader);
-                    throw;
-                }
+                put(Item{keyOf(event), event, std::nullopt});
             }
             if (stopped()) {
-                end(context, *reader);
+                end(context, *source);
                 return;
             }
-            const grpc::Status status = reader->Finish();
+            const grpc::Status status = source->Finish();
             const bool quiet = wasSilent();
             if (stopped()) return;
             if (!quiet && !canSubscribeAgain(status)) throw errorOf(status);
@@ -338,25 +424,19 @@ struct Stream::State {
             const ApiException lost = quiet ? ApiException("STREAM_SILENT", "STREAM_SILENT: no event for too long; subscribing again.", StatusCode::DEADLINE_EXCEEDED)
                                       : status.ok() ? ApiException("STREAM_ENDED", "STREAM_ENDED: the service ended the stream; subscribing again.", StatusCode::OK)
                                                     : errorOf(status);
-            if (handlers.onReconnect) {
-                try {
-                    handlers.onReconnect(StreamReconnect{name, lost, wait});
-                } catch (...) {
-                    // A handler that fails must not end the stream.
-                }
-            }
+            if (handlers.onReconnect) put(Item{"again", {}, StreamReconnect{name, lost, wait}});
             if (stop.waitFor(wait)) return;
             wait = std::min(wait * 2, LONGEST_STREAM_WAIT);
             ++reconnects;
         }
     }
 
-    static void end(grpc::ClientContext& context, grpc::ClientReader<api::StreamEvent>& reader) {
+    static void end(grpc::ClientContext& context, grpc::ClientReader<api::StreamEvent>& source) {
         context.TryCancel();
         api::StreamEvent rest;
-        while (reader.Read(&rest)) {
+        while (source.Read(&rest)) {
         }
-        reader.Finish();
+        source.Finish();
     }
 
     static std::shared_ptr<State> start(std::shared_ptr<AccountCore> core, const char* name, const std::optional<std::string>& connectionId, StreamHandlers handlers, Opener open) {
@@ -364,12 +444,24 @@ struct Stream::State {
         core->requireOpen();
         auto state = std::make_shared<State>();
         state->name = name;
-        state->connection = core->connectionFor(connectionId ? CallOptions(*connectionId) : CallOptions());  // for every later subscription too
+        state->pinned = core->pin(connectionId ? CallOptions(*connectionId) : CallOptions());  // for every later subscription too
         state->core = std::move(core);
         state->handlers = std::move(handlers);
         state->open = std::move(open);
-        state->watchdog = std::thread([state] { state->watch(); });
-        state->thread = std::thread([state] { state->run(); });
+        try {
+            state->watchdog = std::thread([state] { state->runWatchdog(); });
+            state->deliverer = std::thread([state] { state->runDeliverer(); });
+            state->reader = std::thread([state] { state->runReader(); });
+        } catch (...) {  // the system has no more threads: end those that did start
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->readerDone = true;
+                state->changed.notify_all();
+            }
+            if (state->watchdog.joinable()) state->watchdog.join();
+            if (state->deliverer.joinable()) state->deliverer.join();
+            throw;
+        }
         return state;
     }
 };
@@ -389,19 +481,22 @@ Stream& Stream::operator=(Stream&& other) noexcept {
 void Stream::finish() {
     if (!state_) return;
     state_->stop.cancel();
-    if (std::this_thread::get_id() == state_->thread.get_id()) {
-        state_->thread.detach();  // destroyed by one of its own handlers
-        state_->watchdog.detach();
-    } else {
-        state_->thread.join();
-        state_->watchdog.join();
+    const bool byOwnHandler = std::this_thread::get_id() == state_->deliverer.get_id();
+    for (std::thread* thread : {&state_->reader, &state_->watchdog, &state_->deliverer}) {
+        if (byOwnHandler) {
+            thread->detach();  // it ends by itself, and it holds what it needs
+        } else {
+            thread->join();
+        }
     }
     state_.reset();
 }
 
-void Stream::cancel() { state_->stop.cancel(); }
+void Stream::cancel() {
+    if (state_) state_->stop.cancel();
+}
 
-int Stream::reconnects() const { return state_->reconnects; }
+int Stream::reconnects() const { return state_ ? state_->reconnects.load() : 0; }
 
 void Stream::wait() {
     while (!waitFor(std::chrono::hours(1))) {
@@ -409,9 +504,10 @@ void Stream::wait() {
 }
 
 bool Stream::waitFor(milliseconds time) {
-    if (std::this_thread::get_id() == state_->thread.get_id()) throw std::logic_error("a stream handler cannot wait for its own stream");
+    if (!state_) return true;  // moved to another object
+    if (std::this_thread::get_id() == state_->deliverer.get_id()) throw std::logic_error("a stream handler cannot wait for its own stream");
     std::unique_lock<std::mutex> lock(state_->mutex);
-    if (!state_->changed.wait_for(lock, time, [this] { return state_->ended; })) return false;
+    if (!state_->changed.wait_for(lock, std::min(time, LONGEST_WAIT), [this] { return state_->ended; })) return false;
     if (state_->error) std::rethrow_exception(state_->error);
     return true;
 }
@@ -457,7 +553,7 @@ TradeLockerAccount::TradeLockerAccount(Options options, std::shared_ptr<grpc::Ch
     if (!options.id.empty() && !isGuid(options.id)) throw std::invalid_argument("the connection id must be a GUID");
     c.id = c.givenId = options.id;
     setCallTimeout(options.callTimeout);
-    if (options.streamSilence <= milliseconds(0)) throw std::invalid_argument("streamSilence must be more than zero");
+    needTime(options.streamSilence, "streamSilence");
     c.streamSilence = options.streamSilence;
     if (!channel) {
         grpc::SslCredentialsOptions tls;
@@ -501,12 +597,11 @@ std::vector<std::string> TradeLockerAccount::connectionIds() const {
 }
 
 std::optional<std::string> TradeLockerAccount::connectionOf(const std::string& operation, const std::string& clientRequestId) const {
-    const auto sent = core_->sentTrade(operation, clientRequestId);
-    return sent ? std::optional<std::string>(sent->connection) : std::nullopt;
+    return core_->sentConnection(operation, clientRequestId);
 }
 
 void TradeLockerAccount::setCallTimeout(milliseconds timeout) {
-    if (timeout <= milliseconds(0)) throw std::invalid_argument("the timeout must be more than zero");
+    needTime(timeout, "the call timeout");
     std::lock_guard<std::mutex> lock(core_->mutex);
     core_->callTimeout = timeout;
 }
@@ -514,6 +609,7 @@ void TradeLockerAccount::setCallTimeout(milliseconds timeout) {
 // ---------------------------------------------------------------- sign-in
 
 api::AuthenticationReply TradeLockerAccount::authenticateWithPassword(const std::string& email, const std::string& password, const std::string& server) {
+    const auto core = core_;
     api::AuthenticationRequest request;
     request.set_email(email);
     request.set_password(password);
@@ -522,127 +618,182 @@ api::AuthenticationReply TradeLockerAccount::authenticateWithPassword(const std:
 }
 
 api::AuthenticationReply TradeLockerAccount::authenticate(const api::AuthenticationRequest& request) {
-    auto reply = core_->once(*core_->auth, &api::Authentication::Stub::Authenticate, request, "");
-    std::lock_guard<std::mutex> lock(core_->mutex);
-    core_->grantId = reply.grant_id();
-    core_->accounts.assign(reply.accounts().begin(), reply.accounts().end());
+    const auto core = core_;
+    auto reply = core->once(*core->auth, &api::Authentication::Stub::Authenticate, request, CallOptions(""));
+    std::lock_guard<std::mutex> lock(core->mutex);
+    core->grantId = reply.grant_id();
+    core->accounts.assign(reply.accounts().begin(), reply.accounts().end());
     return reply;
 }
 
 api::ConnectionData TradeLockerAccount::connect(const std::string& accountId, const std::optional<std::string>& grantId) {
+    const auto core = core_;
     needId(accountId, "accountId");
     api::ConnectRequest request;
     request.set_grant_id(grantId ? *grantId : this->grantId());
     request.set_account_id(accountId);
     // The id is chosen here, so that a Connect whose answer was lost can be repeated without opening a second connection.
+    // It is listed before it is sent: whatever happens, disconnectAll() can close it.
     const std::string pendingKey = std::string(request.grant_id()) + "\n" + accountId;
-    std::string sendId = core_->givenId;
-    if (sendId.empty()) {
-        std::lock_guard<std::mutex> lock(core_->mutex);
-        const auto pending = core_->pendingIds.find(pendingKey);
-        if (pending == core_->pendingIds.end()) {
-            sendId = newGuid();
-        } else {
-            sendId = pending->second;
-            core_->pendingIds.erase(pending);
+    std::string sendId = core->givenId;
+    bool isNew = false;
+    std::optional<AccountCore::Identity> before;
+    {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        if (sendId.empty()) {
+            const auto pending = core->pendingIds.find(pendingKey);
+            sendId = pending == core->pendingIds.end() ? newGuid() : pending->second;
         }
+        isNew = std::find(core->openIds.begin(), core->openIds.end(), sendId) == core->openIds.end();
+        if (isNew) core->openIds.push_back(sendId);
+        const auto known = core->identities.find(sendId);
+        if (known != core->identities.end()) before = known->second;
+        // From now on the id may stand for the new account. What was started for another one must not send anything with it.
+        core->identities[sendId].next = accountId;
     }
     api::ConnectionReply reply;
     try {
-        reply = core_->once(*core_->connection, &api::Connection::Stub::Connect, request, sendId);
+        reply = core->once(*core->connection, &api::Connection::Stub::Connect, request, CallOptions(sendId));
+        if (reply.data().id().empty() || !isPrintable(std::string(reply.data().id()))) throw ApiException("EMPTY_REPLY", "The answer holds no connection id.", StatusCode::UNKNOWN);
     } catch (const ApiException& error) {
-        if (core_->givenId.empty() && TradeOutcomeUnknown::isUnknown(error.statusCode())) {
-            std::lock_guard<std::mutex> lock(core_->mutex);
-            core_->pendingIds[pendingKey] = sendId;
+        std::lock_guard<std::mutex> lock(core->mutex);
+        if (TradeOutcomeUnknown::isUnknown(error.statusCode())) {  // it may be open: keep the id, and use it again next time
+            if (core->givenId.empty()) core->pendingIds[pendingKey] = sendId;
+            core->identities[sendId] = AccountCore::Identity{accountId, {}, ++core->opened};
+        } else {  // a refusal says nothing about an earlier Connect with this id
+            if (isNew) core->openIds.erase(std::remove(core->openIds.begin(), core->openIds.end(), sendId), core->openIds.end());
+            if (before) {
+                core->identities[sendId].next.clear();
+            } else {
+                core->identities.erase(sendId);
+            }
         }
-        throw;
+        throw ApiException(error.code(), error.message(), error.statusCode(), {}, sendId);
     }
-    if (reply.data().id().empty() || !isPrintable(std::string(reply.data().id()))) throw ApiException("EMPTY_REPLY", "The answer holds no connection id.", StatusCode::UNKNOWN);
-    std::lock_guard<std::mutex> lock(core_->mutex);
-    core_->grantId = request.grant_id();
-    core_->id = reply.data().id();
-    if (std::find(core_->openIds.begin(), core_->openIds.end(), core_->id) == core_->openIds.end()) core_->openIds.push_back(core_->id);
+    std::lock_guard<std::mutex> lock(core->mutex);
+    const std::string id(reply.data().id());
+    core->pendingIds.erase(pendingKey);
+    core->grantId = request.grant_id();
+    core->id = id;
+    if (id != sendId) {  // a trial key: the service chose the id
+        core->identities.erase(sendId);
+        if (isNew) core->openIds.erase(std::remove(core->openIds.begin(), core->openIds.end(), sendId), core->openIds.end());
+        if (std::find(core->openIds.begin(), core->openIds.end(), id) == core->openIds.end()) core->openIds.push_back(id);
+    }
+    core->identities[id] = AccountCore::Identity{accountId, {}, ++core->opened};
     return reply.data();
 }
 
 api::ConnectionReply TradeLockerAccount::connectByToken(const CallOptions& options) {
-    auto reply = core_->read(*core_->connection, &api::Connection::Stub::ConnectByToken, api::Empty(), options);
+    const auto core = core_;
+    const CallOptions pinned = core->pin(options);
+    auto reply = core->read(*core->connection, &api::Connection::Stub::ConnectByToken, api::Empty(), pinned);
     if (!reply.has_data()) throw ApiException("EMPTY_REPLY", "The answer holds no connection.", StatusCode::UNKNOWN);
     return reply;
 }
 
 api::ReconnectReply TradeLockerAccount::reconnect(bool force, const CallOptions& options) {
+    const auto core = core_;
     api::ReconnectRequest request;
     if (force) request.set_force_reconnection(true);
-    return core_->once(*core_->connection, &api::Connection::Stub::Reconnect, request, core_->connectionFor(options), options);
+    return core->once(*core->connection, &api::Connection::Stub::Reconnect, request, core->pin(options));
 }
 
 void TradeLockerAccount::disconnect(const std::optional<std::string>& connectionId) {
-    const std::string id = core_->connectionFor(connectionId ? CallOptions(*connectionId) : CallOptions());
-    core_->once(*core_->connection, &api::Connection::Stub::Disconnect, api::Empty(), id);
-    std::lock_guard<std::mutex> lock(core_->mutex);
-    core_->openIds.erase(std::remove(core_->openIds.begin(), core_->openIds.end(), id), core_->openIds.end());
+    const auto core = core_;
+    const std::string id = *core->pin(connectionId ? CallOptions(*connectionId) : CallOptions()).connectionId;
+    CallOptions limited;
+    limited.timeout = std::min(core->timeout(), DISCONNECT_LIMIT);
+    api::Empty reply;
+    const grpc::Status status = core->call(*core->connection, &api::Connection::Stub::Disconnect, api::Empty(), reply, id, limited, false);
+    const bool gone = status.ok() || reasonOf(status.error_message()) == "TERMINAL_INSTANCE_NOT_FOUND";
+    if (gone) {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        core->openIds.erase(std::remove(core->openIds.begin(), core->openIds.end(), id), core->openIds.end());
+        const auto known = core->identities.find(id);
+        if (known != core->identities.end()) known->second.opened = ++core->opened;  // what was read for it is not valid any more
+        for (auto pending = core->pendingIds.begin(); pending != core->pendingIds.end();) {
+            pending = pending->second == id ? core->pendingIds.erase(pending) : std::next(pending);
+        }
+    }
+    if (!status.ok()) throw errorOf(status, {}, id);
 }
 
-DisconnectAtEnd::DisconnectAtEnd(TradeLockerAccount& account, std::function<void(const std::exception&)> onError)
-    : account_(account), connectionId_(account.id()), onError_(std::move(onError)) {}
+std::vector<std::string> TradeLockerAccount::disconnectAll() {
+    const auto core = core_;
+    std::vector<std::string> failed;
+    for (const std::string& id : connectionIds()) {
+        try {
+            disconnect(id);
+        } catch (const ApiException& error) {
+            if (error.code() != "TERMINAL_INSTANCE_NOT_FOUND") failed.push_back(id);
+        } catch (const std::exception&) {
+            failed.push_back(id);
+        }
+    }
+    return failed;
+}
+
+DisconnectAtEnd::DisconnectAtEnd(TradeLockerAccount& account, std::function<void(const std::vector<std::string>&)> onFailed) : account_(account), onFailed_(std::move(onFailed)) {}
 
 DisconnectAtEnd::~DisconnectAtEnd() {
-    if (connectionId_.empty()) return;
     try {
-        account_.disconnect(connectionId_);
-    } catch (const std::exception& error) {
-        try {
-            if (onError_) onError_(error);
-        } catch (...) {
-        }
+        const auto failed = account_.disconnectAll();
+        if (!failed.empty() && onFailed_) onFailed_(failed);
+    } catch (...) {
     }
 }
 
 // ---------------------------------------------------------------- reads
 
-api::CapabilitiesReply TradeLockerAccount::getCapabilities(const CallOptions& options) { return core_->read(*core_->capabilities, &api::Capabilities::Stub::GetCapabilities, api::Empty(), options); }
+api::CapabilitiesReply TradeLockerAccount::getCapabilities(const CallOptions& options) { const auto core = core_; return core->read(*core->capabilities, &api::Capabilities::Stub::GetCapabilities, api::Empty(), options); }
 
-api::AccountSummaryReply TradeLockerAccount::accountSummary(const CallOptions& options) { return core_->read(*core_->account, &api::AccountHelper::Stub::AccountSummary, api::Empty(), options); }
+api::AccountSummaryReply TradeLockerAccount::accountSummary(const CallOptions& options) { const auto core = core_; return core->read(*core->account, &api::AccountHelper::Stub::AccountSummary, api::Empty(), options); }
 
-api::Snapshot TradeLockerAccount::openedOrders(const CallOptions& options) { return core_->read(*core_->account, &api::AccountHelper::Stub::OpenedOrders, api::Empty(), options); }
+api::Snapshot TradeLockerAccount::openedOrders(const CallOptions& options) { const auto core = core_; return core->read(*core->account, &api::AccountHelper::Stub::OpenedOrders, api::Empty(), options); }
 
-api::HistoryReply TradeLockerAccount::history(const api::HistoryRequest& request, const CallOptions& options) { return core_->read(*core_->account, &api::AccountHelper::Stub::History, withLimit(request), options); }
+api::HistoryReply TradeLockerAccount::history(const api::HistoryRequest& request, const CallOptions& options) { const auto core = core_; return core->read(*core->account, &api::AccountHelper::Stub::History, withLimit(request), options); }
 
-api::JournalReply TradeLockerAccount::journal(const CallOptions& options) { return core_->read(*core_->account, &api::AccountHelper::Stub::Journal, api::Empty(), options); }
+api::JournalReply TradeLockerAccount::journal(const CallOptions& options) { const auto core = core_; return core->read(*core->account, &api::AccountHelper::Stub::Journal, api::Empty(), options); }
 
-api::InstrumentsReply TradeLockerAccount::symbols(const CallOptions& options) { return core_->read(*core_->market, &api::MarketInfo::Stub::Symbols, api::Empty(), options); }
+api::InstrumentsReply TradeLockerAccount::symbols(const CallOptions& options) { const auto core = core_; return core->read(*core->market, &api::MarketInfo::Stub::Symbols, api::Empty(), options); }
 
 api::Instrument TradeLockerAccount::symbolInfo(const std::string& symbolId, const CallOptions& options) {
+    const auto core = core_;
     needId(symbolId, "symbolId");
     api::SymbolRequest request;
     request.set_symbol_id(symbolId);
-    return core_->read(*core_->market, &api::MarketInfo::Stub::SymbolInfo, request, options);
+    return core->read(*core->market, &api::MarketInfo::Stub::SymbolInfo, request, options);
 }
 
 api::Quote TradeLockerAccount::quote(const std::string& symbolId, const CallOptions& options) {
+    const auto core = core_;
     needId(symbolId, "symbolId");
     api::SymbolRequest request;
     request.set_symbol_id(symbolId);
-    return core_->read(*core_->market, &api::MarketInfo::Stub::Quote, request, options);
+    return core->read(*core->market, &api::MarketInfo::Stub::Quote, request, options);
 }
 
 api::RequiredMarginReply TradeLockerAccount::requiredMargin(const api::RequiredMarginRequest& request, const CallOptions& options) {
-    return core_->read(*core_->market, &api::MarketInfo::Stub::RequiredMargin, request, options);
+    const auto core = core_;
+    return core->read(*core->market, &api::MarketInfo::Stub::RequiredMargin, request, options);
 }
 
-api::BarsReply TradeLockerAccount::bars(const api::BarsRequest& request, const CallOptions& options) { return core_->read(*core_->history, &api::QuoteHistory::Stub::Bars, withLimit(request), options); }
+api::BarsReply TradeLockerAccount::bars(const api::BarsRequest& request, const CallOptions& options) { const auto core = core_; return core->read(*core->history, &api::QuoteHistory::Stub::Bars, withLimit(request), options); }
 
-api::Command TradeLockerAccount::getCommand(const std::string& operation, const std::string& clientRequestId, const CallOptions& options) {
+TradeCommand TradeLockerAccount::getCommand(const std::string& operation, const std::string& clientRequestId, const CallOptions& options) {
+    const auto core = core_;
     api::GetCommandRequest request;
     request.set_operation(operation);
     request.set_client_request_id(clientRequestId);
-    return core_->read(*core_->trading, &api::TradingHelper::Stub::GetCommand, request, options);
+    const CallOptions pinned = core->pin(options);
+    return TradeCommand(core->read(*core->trading, &api::TradingHelper::Stub::GetCommand, request, pinned), *pinned.connectionId);
 }
 
 // ---------------------------------------------------------------- trading: sent exactly once, never replayed
 
-api::Command TradeLockerAccount::orderSend(const api::PlaceOrderRequest& request, const CallOptions& options) {
+TradeCommand TradeLockerAccount::orderSend(const api::PlaceOrderRequest& request, const CallOptions& options) {
+    const auto core = core_;
     needId(std::string(request.symbol_id()), "symbol_id");
     needPositive(request.quantity(), "quantity");
     if (request.type() == "market" && request.has_price()) throw std::invalid_argument("a market order has no price");
@@ -650,54 +801,61 @@ api::Command TradeLockerAccount::orderSend(const api::PlaceOrderRequest& request
     if (request.has_price()) needPositive(request.price(), "price");
     if (request.has_stop_loss()) needPositive(request.stop_loss(), "stop_loss");
     if (request.has_take_profit()) needPositive(request.take_profit(), "take_profit");
-    return core_->trade("OrderSend", &api::TradingHelper::Stub::OrderSend, request, options, request.type() != "market");
+    return core->trade("OrderSend", &api::TradingHelper::Stub::OrderSend, request, options, request.type() != "market");
 }
 
-api::Command TradeLockerAccount::orderCancel(const api::CancelOrderRequest& request, const CallOptions& options) {
+TradeCommand TradeLockerAccount::orderCancel(const api::CancelOrderRequest& request, const CallOptions& options) {
+    const auto core = core_;
     needId(std::string(request.order_id()), "order_id");
-    return core_->trade("OrderCancel", &api::TradingHelper::Stub::OrderCancel, request, options, false);
+    return core->trade("OrderCancel", &api::TradingHelper::Stub::OrderCancel, request, options, false);
 }
 
-api::Command TradeLockerAccount::orderModify(const api::ModifyOrderRequest& request, const CallOptions& options) {
+TradeCommand TradeLockerAccount::orderModify(const api::ModifyOrderRequest& request, const CallOptions& options) {
+    const auto core = core_;
     needId(std::string(request.order_id()), "order_id");
     if (request.has_quantity()) needPositive(request.quantity(), "quantity");
     if (request.has_price()) needPositive(request.price(), "price");
     checkProtection(request.stop_loss(), "stop_loss");
     checkProtection(request.take_profit(), "take_profit");
-    return core_->trade("OrderModify", &api::TradingHelper::Stub::OrderModify, request, options, false);
+    return core->trade("OrderModify", &api::TradingHelper::Stub::OrderModify, request, options, false);
 }
 
-api::Command TradeLockerAccount::positionClose(const api::ClosePositionRequest& request, const CallOptions& options) {
+TradeCommand TradeLockerAccount::positionClose(const api::ClosePositionRequest& request, const CallOptions& options) {
+    const auto core = core_;
     needId(std::string(request.position_id()), "position_id");
     needPositive(request.quantity(), "quantity");
-    return core_->trade("PositionClose", &api::TradingHelper::Stub::PositionClose, request, options, false);
+    return core->trade("PositionClose", &api::TradingHelper::Stub::PositionClose, request, options, false);
 }
 
-api::Command TradeLockerAccount::positionModify(const api::ModifyPositionRequest& request, const CallOptions& options) {
+TradeCommand TradeLockerAccount::positionModify(const api::ModifyPositionRequest& request, const CallOptions& options) {
+    const auto core = core_;
     needId(std::string(request.position_id()), "position_id");
     checkProtection(request.stop_loss(), "stop_loss");
     checkProtection(request.take_profit(), "take_profit");
-    return core_->trade("PositionModify", &api::TradingHelper::Stub::PositionModify, request, options, false);
+    return core->trade("PositionModify", &api::TradingHelper::Stub::PositionModify, request, options, false);
 }
 
 // ---------------------------------------------------------------- streams
 
 Stream TradeLockerAccount::onQuotes(const std::vector<std::string>& symbolIds, StreamHandlers handlers, const std::optional<std::string>& connectionId) {
+    const auto core = core_;
     if (symbolIds.empty() || symbolIds.size() > MAX_QUOTE_SYMBOLS) throw std::invalid_argument("subscribe to 1 to 20 symbols");
     for (const std::string& symbolId : symbolIds) needId(symbolId, "symbolId");
     api::SubscribeRequest request;
     for (const std::string& symbolId : symbolIds) request.add_symbol_ids(symbolId);
-    return Stream(Stream::State::start(core_, "OnQuotes", connectionId, std::move(handlers),
+    return Stream(Stream::State::start(core, "OnQuotes", connectionId, std::move(handlers),
                                        [request](AccountCore& core, grpc::ClientContext& context) { return core.streams->OnQuotes(&context, request); }));
 }
 
 Stream TradeLockerAccount::onTrade(StreamHandlers handlers, const std::optional<std::string>& connectionId) {
-    return Stream(Stream::State::start(core_, "OnTrade", connectionId, std::move(handlers),
+    const auto core = core_;
+    return Stream(Stream::State::start(core, "OnTrade", connectionId, std::move(handlers),
                                        [](AccountCore& core, grpc::ClientContext& context) { return core.streams->OnTrade(&context, api::Empty()); }));
 }
 
 Stream TradeLockerAccount::onAccount(StreamHandlers handlers, const std::optional<std::string>& connectionId) {
-    return Stream(Stream::State::start(core_, "OnAccount", connectionId, std::move(handlers),
+    const auto core = core_;
+    return Stream(Stream::State::start(core, "OnAccount", connectionId, std::move(handlers),
                                        [](AccountCore& core, grpc::ClientContext& context) { return core.streams->OnAccount(&context, api::Empty()); }));
 }
 

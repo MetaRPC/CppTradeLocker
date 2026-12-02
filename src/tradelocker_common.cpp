@@ -59,6 +59,28 @@ std::string Decimal::canonical() const {
     return (negative ? "-" : "") + digits.substr(zeros);
 }
 
+std::optional<Decimal> Decimal::difference(const Decimal& a, const Decimal& b) {
+    if (a.sign() < 0 || b.sign() < 0) return std::nullopt;
+    const std::string x = a.canonical(), y = b.canonical();
+    const auto whole = [](const std::string& s) { return s.substr(0, s.find('.')); };
+    const auto fraction = [](const std::string& s) { return s.find('.') == std::string::npos ? std::string() : s.substr(s.find('.') + 1); };
+    const std::size_t left = std::max(whole(x).size(), whole(y).size()), right = std::max(fraction(x).size(), fraction(y).size());
+    const auto digits = [&](const std::string& s) {
+        const std::string w = whole(s), f = fraction(s);
+        return std::string(left - w.size(), '0') + w + f + std::string(right - f.size(), '0');
+    };
+    std::string top = digits(x);
+    const std::string bottom = digits(y);
+    if (top < bottom) return std::nullopt;
+    int borrow = 0;
+    for (std::size_t i = top.size(); i-- > 0;) {
+        int digit = top[i] - bottom[i] - borrow;
+        borrow = digit < 0 ? 1 : 0;
+        top[i] = static_cast<char>('0' + digit + 10 * borrow);
+    }
+    return Decimal(Decimal(top.substr(0, left) + (right ? "." + top.substr(left) : "")).canonical());
+}
+
 // ---------------------------------------------------------------- errors
 
 ApiException::ApiException(std::string code, std::string message, StatusCode statusCode, std::string clientRequestId, std::string connectionId)
@@ -103,6 +125,7 @@ bool CancellationToken::cancelled() const {
 }
 
 bool CancellationToken::waitFor(std::chrono::milliseconds time) const {
+    time = std::min<std::chrono::milliseconds>(time, std::chrono::hours(24 * 365));  // a larger one overflows the clock
     std::unique_lock<std::mutex> lock(state_->mutex);
     return state_->changed.wait_for(lock, time, [this] { return state_->cancelled; });
 }

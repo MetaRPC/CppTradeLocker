@@ -15,8 +15,13 @@ stream.cancel();
   (about 10 times a second), so compare it with the one before
 * `onAccount(handlers)`: account figures, at least once a second
 
-Each stream has its own thread. Both handlers run on it, never on yours. Keep the `Stream` object as long as you want events: when it is destroyed the stream ends.
-A stream belongs to the connection it was started on, also after you connected another account.
+Both handlers of a stream run on one thread of the stream, never on yours and never at the same time. Keep the `Stream` object as long as you want events: when it is destroyed the stream ends.
+A stream belongs to the connection and the account it was started on, also after you connected another account.
+
+## Slow handlers
+
+A slow handler does not get old news. While it runs, the SDK keeps only the newest: `onQuotes` the newest price of each symbol, `onTrade` and `onAccount` the newest list.
+So events can be left out. `event.timestamp_ms()` says how old an event is.
 
 | Method | What it does |
 | :-- | :-- |

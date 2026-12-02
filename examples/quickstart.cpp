@@ -3,7 +3,7 @@
 
 namespace sdk = metarpc::tradelocker;
 
-void quickstart(sdk::TradeLockerAccount& account) {
+void quickstart(sdk::TradeLockerAccount& account, const sdk::CancellationToken&) {
     const auto text = [](const std::optional<sdk::Decimal>& value) { return value ? value->str() : std::string("not available"); };
     const auto summary = account.accountSummary();
     std::cout << "balance " << text(sdk::toDecimal(summary.balance())) << " " << summary.currency() << ", equity " << text(sdk::toDecimal(summary.equity())) << "\n";

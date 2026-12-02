@@ -6,7 +6,7 @@
 
 namespace sdk = metarpc::tradelocker;
 
-void lowLevel(sdk::TradeLockerAccount& account) {
+void lowLevel(sdk::TradeLockerAccount& account, const sdk::CancellationToken&) {
     const std::int64_t day = 24LL * 60 * 60 * 1000;
     const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 

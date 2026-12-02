@@ -134,8 +134,10 @@ TEST(wire_a_dead_link_is_noticed_by_a_waiting_call) {
     options.callTimeout = milliseconds(50000);
     const auto account = sdk::TestAccess::account(options, channel("127.0.0.1:" + std::to_string(dead.port()), arguments));
     const auto before = std::chrono::steady_clock::now();
-    EXPECT_EQ("UNAVAILABLE", THROWN(sdk::ApiException, account->disconnect()).code());
+    EXPECT_EQ("UNAVAILABLE", THROWN(sdk::ApiException, account->reconnect()).code());
     EXPECT(std::chrono::steady_clock::now() - before < milliseconds(20000));
+    THROWN(sdk::ApiException, account->disconnect());  // it has a short limit of its own
+    EXPECT(std::chrono::steady_clock::now() - before < milliseconds(35000));
 }
 
 // Statuses that gRPC makes up look like refusals (RESOURCE_EXHAUSTED, PERMISSION_DENIED ...), but the trade may have run.

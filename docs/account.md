@@ -11,7 +11,8 @@ Every method waits for its answer. Several threads may use one account at the sa
 | `connectByToken()` | checks the connection |
 | `reconnect(force)` | repairs the broker link |
 | `disconnect(connectionId)` | closes the current connection, or the one you name |
-| `connectionIds()` | the connections this object opened and did not close |
+| `connectionIds()` | the connections this object opened, or tried to open, and did not close |
+| `disconnectAll()` | closes all of them and returns the ids that failed |
 | `isTrial()` | true with the key `TRIAL` |
 | `close()` | closes the network channel and stops the streams; it does not disconnect |
 | `getCapabilities()` | what the service supports; needs no connection |
@@ -25,6 +26,7 @@ Every method waits for its answer. Several threads may use one account at the sa
 | `requiredMargin(request)` | the service answers `REQUIRED_MARGIN_UNSUPPORTED` on TradeLocker |
 | `bars(request)` | price bars: M1 M5 M15 M30 H1 H4 D1 W1 MN1, at most 31 days, `limit` 1 to 1000 |
 | `getCommand(operation, clientRequestId, options)` | stored state of a trading command, on the connection it was sent on |
+| `connectionOf(operation, clientRequestId)` | the connection a trade was sent on |
 | `orderSend(request, options)` | places an order |
 | `orderCancel(request, options)` | cancels a pending order |
 | `orderModify(request, options)` | changes a pending order |
@@ -38,7 +40,9 @@ Reads are tried up to three times when the service is briefly unavailable (statu
 gRPC's own retries are off.
 
 Every call takes `CallOptions` at the end: a connection id, a cancellation token, a time limit. Without a connection id a call uses the current connection
-at the moment it starts, and its retries stay on that connection.
+at the moment it starts, and its retries stay on that connection. Time limits are more than zero and at most 24 hours.
+
+The trading calls return a `TradeCommand`: the answer, and the connection it was sent on. `message()` is the raw message.
 
 ## Rows
 

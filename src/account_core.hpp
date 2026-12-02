@@ -8,7 +8,9 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
@@ -21,6 +23,9 @@
 namespace metarpc {
 namespace tradelocker {
 
+/// No wait is longer than this. It also keeps the arithmetic of times from overflowing.
+constexpr std::chrono::milliseconds LONGEST_WAIT = std::chrono::hours(24);
+
 std::string newRequestId();
 /// The given id when it is allowed, or a new one when it is empty.
 std::string requestId(const std::string& given);
@@ -29,12 +34,21 @@ std::string reasonOf(const std::string& detail);
 StatusCode codeOf(const grpc::Status& status);
 ApiException errorOf(const grpc::Status& status, const std::string& clientRequestId = {}, const std::string& connectionId = {});
 ApiException closedError();
+/// Refuses a time that is not more than zero, or too large.
+void needTime(std::chrono::milliseconds time, const char* name);
 
-struct AccountCore {
+/// Lives as long as anything uses it: the account, every running call and every stream hold it.
+struct AccountCore : std::enable_shared_from_this<AccountCore> {
     /// A trade this object sent.
     struct Sent {
-        std::string connection;
+        std::string connection, operation, requestId;
         bool resting;  ///< a limit or stop order
+    };
+    /// Which account an id stands for. The same id can be used for another account later.
+    struct Identity {
+        std::string account;
+        std::string next;  ///< the account of a Connect that is not answered yet, else empty
+        std::uint64_t opened = 0;  ///< grows with every Connect and Disconnect of the id
     };
     static constexpr std::size_t REMEMBERED_TRADES = 10000;
     static constexpr int READ_TRIES = 3;
@@ -56,19 +70,18 @@ struct AccountCore {
     mutable std::mutex mutex;  // guards the fields below
     std::string id, grantId;
     std::vector<std::string> openIds;
-    std::map<std::string, std::string> pendingIds;  // ids of Connect calls whose answer was lost
+    std::map<std::string, std::string> pendingIds;  // ids of Connect calls whose answer was lost, by grant and account
+    std::map<std::string, Identity> identities;     // by connection id
+    std::uint64_t opened = 0;
     std::vector<api::ProviderAccount> accounts;
     std::chrono::milliseconds callTimeout{};
-    mutable std::map<std::string, Sent> sent;
+    mutable std::map<std::string, Sent> sent;  // by connection id, operation and request id
     mutable std::deque<std::string> sentOrder;
 
     std::string currentId() const {
         std::lock_guard<std::mutex> lock(mutex);
         return id;
     }
-
-    /// The connection of one operation. Ask once, at its start, and use the answer for every step.
-    std::string connectionFor(const CallOptions& options) const;
 
     std::chrono::milliseconds timeout() const {
         std::lock_guard<std::mutex> lock(mutex);
@@ -79,13 +92,58 @@ struct AccountCore {
         if (closing.cancelled()) throw closedError();
     }
 
-    void remember(const std::string& operation, const std::string& clientRequestId, const std::string& connectionId, bool resting) const {
-        const std::string key = operation + ":" + clientRequestId;
+    // ------------------------------------------------------------ one operation, one connection, one account
+
+    Identity identityOf(const std::string& connectionId) const {
         std::lock_guard<std::mutex> lock(mutex);
-        if (sent.emplace(key, Sent{connectionId, resting}).second) {
+        const auto found = identities.find(connectionId);
+        return found == identities.end() ? Identity{} : found->second;
+    }
+
+    /// The options of one operation, fixed to a connection and to the account that connection stands for now. Ask once, at the start of the operation.
+    CallOptions pin(const CallOptions& options) const;
+
+    /// Throws when the id of the operation now stands for another account, or may do so in a moment. Nothing is sent then.
+    void requireSameAccount(const CallOptions& pinned) const {
+        if (!pinned.pinnedAccount) return;
+        const Identity now = identityOf(*pinned.connectionId);
+        if (now.account == *pinned.pinnedAccount && (now.next.empty() || now.next == *pinned.pinnedAccount)) return;
+        throw ApiException("CONNECTION_CHANGED", "CONNECTION_CHANGED: this connection id was connected to another account meanwhile. Nothing was sent.", StatusCode::FAILED_PRECONDITION,
+                           {}, *pinned.connectionId);
+    }
+
+    /// True while nobody knows whether the id will stand for another account.
+    bool isUndecided(const CallOptions& pinned) const {
+        const Identity now = identityOf(*pinned.connectionId);
+        return !now.next.empty() && now.account == *pinned.pinnedAccount && now.next != *pinned.pinnedAccount;
+    }
+
+    /// The same, with something to do first.
+    template <class First>
+    void requireSameAccountOr(const CallOptions& pinned, First first) const {
+        if (isUndecided(pinned)) return;  // a refused Connect changes nothing
+        try {
+            requireSameAccount(pinned);
+        } catch (const ApiException&) {
+            first();
+            throw;
+        }
+    }
+
+    // ------------------------------------------------------------ where trades were sent
+
+    static std::string sentKey(const std::string& connectionId, const std::string& operation, const std::string& clientRequestId) {
+        return connectionId + "\n" + operation + "\n" + clientRequestId;
+    }
+
+    void remember(const std::string& operation, const std::string& clientRequestId, const std::string& connectionId, bool resting) const {
+        const std::string key = sentKey(connectionId, operation, clientRequestId);
+        std::lock_guard<std::mutex> lock(mutex);
+        const Sent one{connectionId, operation, clientRequestId, resting};
+        if (sent.emplace(key, one).second) {
             sentOrder.push_back(key);
         } else {
-            sent[key] = Sent{connectionId, resting};
+            sent[key] = one;
         }
         while (sentOrder.size() > REMEMBERED_TRADES) {
             sent.erase(sentOrder.front());
@@ -93,11 +151,28 @@ struct AccountCore {
         }
     }
 
-    std::optional<Sent> sentTrade(const std::string& operation, const std::string& clientRequestId) const {
+    std::optional<Sent> sentOn(const std::string& connectionId, const std::string& operation, const std::string& clientRequestId) const {
         std::lock_guard<std::mutex> lock(mutex);
-        const auto found = sent.find(operation + ":" + clientRequestId);
+        const auto found = sent.find(sentKey(connectionId, operation, clientRequestId));
         return found == sent.end() ? std::nullopt : std::optional<Sent>(found->second);
     }
+
+    /// The connection a trade was sent on, when there is only one. Several: AMBIGUOUS_REQUEST_ID, never a guess.
+    std::optional<std::string> sentConnection(const std::string& operation, const std::string& clientRequestId) const {
+        std::optional<std::string> found;
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& one : sent) {
+            if (one.second.operation != operation || one.second.requestId != clientRequestId) continue;
+            if (found) {
+                throw ApiException("AMBIGUOUS_REQUEST_ID", "AMBIGUOUS_REQUEST_ID: this request id was used on several connections. Say which connection you mean.",
+                                   StatusCode::FAILED_PRECONDITION, clientRequestId);
+            }
+            found = one.second.connection;
+        }
+        return found;
+    }
+
+    // ------------------------------------------------------------ calls
 
     void addHeaders(grpc::ClientContext& context, const std::string& connectionId) const {
         context.AddMetadata("apikey", apiKey);
@@ -112,24 +187,27 @@ struct AccountCore {
         return wake.waitFor(time);
     }
 
-    /// One call, sent once.
+    /// One call, sent once. `stoppable` is false only for Disconnect: it must go out also while everything else is being stopped.
     template <class Stub, class Request, class Reply>
     grpc::Status call(Stub& stub, grpc::Status (Stub::*method)(grpc::ClientContext*, const Request&, Reply*), const Request& request, Reply& reply,
-                      const std::string& connectionId, const CallOptions& options = {}) const {
+                      const std::string& connectionId, const CallOptions& options = {}, bool stoppable = true) const {
         grpc::ClientContext context;
         addHeaders(context, connectionId);
-        context.set_deadline(std::chrono::system_clock::now() + options.timeout.value_or(timeout()));
-        CancelHook onClose(closing, [&context] { context.TryCancel(); });
+        const std::chrono::milliseconds limit = options.timeout.value_or(timeout());
+        needTime(limit, "the timeout of the call");
+        context.set_deadline(std::chrono::system_clock::now() + limit);
+        static const CancellationToken never;
+        CancelHook onClose(stoppable ? closing : never, [&context] { context.TryCancel(); });
         CancelHook onCancel(options.cancel, [&context] { context.TryCancel(); });
         return (stub.*method)(&context, request, &reply);
     }
 
     template <class Stub, class Request, class Reply>
-    Reply once(Stub& stub, grpc::Status (Stub::*method)(grpc::ClientContext*, const Request&, Reply*), const Request& request, const std::string& connectionId,
-               const CallOptions& options = {}) const {
+    Reply once(Stub& stub, grpc::Status (Stub::*method)(grpc::ClientContext*, const Request&, Reply*), const Request& request, const CallOptions& pinned) const {
         requireOpen();
+        requireSameAccount(pinned);
         Reply reply;
-        const grpc::Status status = call(stub, method, request, reply, connectionId, options);
+        const grpc::Status status = call(stub, method, request, reply, pinned.connectionId.value_or(std::string()), pinned);
         if (!status.ok()) throw errorOf(status);
         return reply;
     }
@@ -137,11 +215,12 @@ struct AccountCore {
     /// A read: up to three tries when the service is briefly unavailable, all on the connection it started with.
     template <class Stub, class Request, class Reply>
     Reply read(Stub& stub, grpc::Status (Stub::*method)(grpc::ClientContext*, const Request&, Reply*), const Request& request, const CallOptions& options) const {
-        const std::string connectionId = connectionFor(options);
+        const CallOptions pinned = pin(options);
         for (int attempt = 1;; ++attempt) {
             requireOpen();
+            requireSameAccount(pinned);
             Reply reply;
-            const grpc::Status status = call(stub, method, request, reply, connectionId, options);
+            const grpc::Status status = call(stub, method, request, reply, *pinned.connectionId, pinned);
             if (status.ok()) return reply;
             if (status.error_code() != grpc::StatusCode::UNAVAILABLE || attempt >= READ_TRIES) throw errorOf(status);
             if (pause(std::chrono::milliseconds(250 * attempt), options.cancel)) {
@@ -153,7 +232,7 @@ struct AccountCore {
 
     /// Sends a trade. One attempt only: a lost answer may mean an executed trade. The caller's request is never changed.
     template <class Request>
-    api::Command trade(const char* operation, grpc::Status (api::TradingHelper::Stub::*method)(grpc::ClientContext*, const Request&, api::Command*),
+    TradeCommand trade(const char* operation, grpc::Status (api::TradingHelper::Stub::*method)(grpc::ClientContext*, const Request&, api::Command*),
                        Request request, const CallOptions& options, bool resting) const;
 };
 

@@ -3,28 +3,29 @@
 #include "mini_test.hpp"
 #include "sign_in.hpp"
 
+#include <csignal>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 
-void quickstart(sdk::TradeLockerAccount& account);
-void streaming(sdk::TradeLockerAccount& account);
+void quickstart(sdk::TradeLockerAccount& account, const sdk::CancellationToken& stop);
+void streaming(sdk::TradeLockerAccount& account, const sdk::CancellationToken& stop);
 extern int streamingSeconds;
-void trading(sdk::TradeLockerAccount& account);
-void lowLevel(sdk::TradeLockerAccount& account);
+void trading(sdk::TradeLockerAccount& account, const sdk::CancellationToken& stop);
+void lowLevel(sdk::TradeLockerAccount& account, const sdk::CancellationToken& stop);
 
 namespace {
 
 /// What the example printed.
-std::string run(Fake& fake, void (*example)(sdk::TradeLockerAccount&)) {
+std::string run(Fake& fake, void (*example)(sdk::TradeLockerAccount&, const sdk::CancellationToken&), const sdk::CancellationToken& stop = {}) {
     fake.signIn();
     std::ostringstream text;
     std::streambuf* const before = std::cout.rdbuf(text.rdbuf());
     try {
-        example(fake.account());
-    } catch (...) {
-        std::cout.rdbuf(before);
-        throw;
+        example(fake.account(), stop);
+    } catch (const std::exception& error) {
+        text << "threw " << error.what();
     }
     std::cout.rdbuf(before);
     return text.str();
@@ -56,51 +57,175 @@ TEST(example_low_level) {
     EXPECT(has(text, "1 bars of EURUSD"));
 }
 
-TEST(example_trading_closes_what_it_opened) {
-    Fake f;
+namespace {
+
+/// A broker for the trading example: an order opens p9, a close removes it.
+void simpleBroker(Fake& f) {
+    f.s.positions.clear();
     f.s.tradeState = api::COMPLETED;
+    f.s.onTrade = [&f](const std::string& operation, int, api::Command*) {
+        std::lock_guard<std::mutex> lock(f.s.mutex);
+        if (operation == "OrderSend") f.s.positions.push_back(position("p9", "7", "1000.50"));
+        if (operation == "PositionClose") f.s.positions.clear();
+        return grpc::Status::OK;
+    };
+}
+
+/// The simple broker, with something special for one operation.
+void brokerBut(Fake& f, const std::string& special, std::function<grpc::Status()> answer) {
+    simpleBroker(f);
+    const auto simple = f.s.onTrade;
+    f.s.onTrade = [simple, special, answer](const std::string& operation, int nth, api::Command* reply) { return operation == special ? answer() : simple(operation, nth, reply); };
+}
+
+const char* const STILL_OPEN = "WARNING: position p9 may still be open";
+
+}  // namespace
+
+TEST(example_trading_protects_and_closes_what_it_opened) {
+    Fake f;
+    simpleBroker(f);
     const auto text = run(f, trading);
-    EXPECT(has(text, "buy: COMPLETED") && has(text, "protect: COMPLETED") && has(text, "close: COMPLETED"));
-    EXPECT(has(text, "still open"));  // the fake never removes it, and the example notices
-    EXPECT_EQ("1.07800", f.s.last<api::ModifyPositionRequest>("PositionModify").stop_loss().value().value());
+    EXPECT(has(text, "buy: COMPLETED") && has(text, "protect: COMPLETED") && has(text, "close: COMPLETED") && has(text, "is closed"));
+    EXPECT(!has(text, "WARNING"));
     EXPECT_EQ("p9", f.s.last<api::ClosePositionRequest>("PositionClose").position_id());
     EXPECT_EQ("1000.50", f.s.last<api::ClosePositionRequest>("PositionClose").quantity().value());
     EXPECT_EQ("1000", f.s.last<api::PlaceOrderRequest>("OrderSend").quantity().value());
+    EXPECT_EQ("1.07800", f.s.last<api::ModifyPositionRequest>("PositionModify").stop_loss().value().value());
+}
+
+TEST(example_trading_does_nothing_when_there_is_a_position_already) {
+    Fake f;  // has positions in EURUSD
+    const auto text = run(f, trading);
+    EXPECT(has(text, "already have a EURUSD position") && !has(text, "WARNING"));
+    for (const char* name : TRADES) EXPECT_EQ(0, f.s.count(name));
+}
+
+TEST(example_trading_still_closes_when_protecting_is_refused) {
+    Fake f;
+    brokerBut(f, "PositionModify", [] { return failure(grpc::StatusCode::FAILED_PRECONDITION, "MARKET_CLOSED: later"); });
+    const auto text = run(f, trading);
+    EXPECT(has(text, "protect: MARKET_CLOSED") && has(text, "close: COMPLETED") && !has(text, "WARNING"));
+    EXPECT_EQ(1, f.s.count("PositionClose"));
+}
+
+TEST(example_trading_warns_when_the_close_is_refused_or_unknown_and_never_sends_it_again) {
+    for (const auto code : {grpc::StatusCode::FAILED_PRECONDITION, grpc::StatusCode::UNAVAILABLE}) {
+        Fake f;
+        brokerBut(f, "PositionClose", [code] { return failure(code, code == grpc::StatusCode::UNAVAILABLE ? "" : "MARKET_CLOSED: later"); });
+        EXPECT(has(run(f, trading), STILL_OPEN));
+        EXPECT_EQ(1, f.s.count("PositionClose"));
+    }
+}
+
+TEST(example_trading_warns_when_the_service_goes_away_after_the_buy) {
+    Fake f;
+    brokerBut(f, "PositionModify", [&f] {
+        f.s.failAll = grpc::StatusCode::PERMISSION_DENIED;  // from now on everything else is refused
+        return failure(grpc::StatusCode::PERMISSION_DENIED, "API_KEY_INVALID: no");
+    });
+    EXPECT(has(run(f, trading), STILL_OPEN));
 }
 
 TEST(example_trading_does_not_send_a_lost_order_again) {
     Fake f;
+    f.s.positions.clear();
     f.s.tradeFailure = grpc::StatusCode::UNAVAILABLE;
     f.s.commandMissing = 1000;
-    EXPECT(has(run(f, trading), "WARNING: outcome of OrderSend: no record"));
+    EXPECT(has(run(f, trading), "WARNING: a position may be open"));
     EXPECT_EQ(1, f.s.count("OrderSend"));
     EXPECT_EQ(0, f.s.count("PositionClose"));
-}
-
-TEST(example_trading_warns_when_it_fails_with_an_open_position) {
-    Fake f;
-    f.s.tradeState = api::COMPLETED;
-    f.s.onTrade = [](const std::string& operation, int, api::Command*) {
-        return operation == "PositionModify" ? failure(grpc::StatusCode::FAILED_PRECONDITION, "MARKET_CLOSED: later") : grpc::Status::OK;
-    };
-    std::ostringstream text;
-    std::streambuf* const before = std::cout.rdbuf(text.rdbuf());
-    bool threw = false;
-    try {
-        trading(f.account());
-    } catch (const sdk::ApiException& e) {
-        threw = e.code() == "MARKET_CLOSED";
-    }
-    std::cout.rdbuf(before);
-    EXPECT(threw && has(text.str(), "WARNING: position p9 may still be open"));
 }
 
 TEST(example_trading_warns_when_no_position_is_found) {
     Fake f;
     f.s.positions.clear();
     f.s.tradeState = api::COMPLETED;
-    EXPECT(has(run(f, trading), "WARNING: No position was found"));
+    EXPECT(has(run(f, trading), "WARNING: a position may be open"));
     EXPECT_EQ(0, f.s.count("PositionClose"));
+}
+
+TEST(example_trading_a_refused_order_gives_no_warning) {
+    Fake f;
+    f.s.positions.clear();
+    f.s.tradeFailure = grpc::StatusCode::PERMISSION_DENIED;
+    f.s.tradeDetail = "API_KEY_READ_ONLY: no trading";
+    EXPECT(!has(run(f, trading), "WARNING"));
+    f.s.tradeFailure = 0;
+    f.s.tradeState = api::REJECTED;
+    EXPECT(!has(run(f, trading), "WARNING"));
+}
+
+TEST(example_trading_closes_only_its_own_units_of_an_older_position) {
+    Fake f;
+    f.s.positions.clear();
+    f.s.tradeState = api::COMPLETED;
+    f.s.onTrade = [&f](const std::string& operation, int, api::Command* reply) {
+        std::lock_guard<std::mutex> lock(f.s.mutex);
+        if (operation == "OrderSend") {
+            reply->clear_position_id();
+            f.s.positions = {position("p9", "7", "6000")};
+        }
+        if (operation == "PositionClose") f.s.positions = {position("p9", "7", "5000")};
+        return grpc::Status::OK;
+    };
+    // Somebody else opened 5000 units after the example looked and before it bought.
+    f.s.onOpenedOrders = [](int nth, api::Snapshot* reply) {
+        if (nth == 2) *reply->add_positions() = position("p9", "7", "5000");
+    };
+    const auto text = run(f, trading);
+    EXPECT_EQ(0, f.s.count("PositionModify"));  // the stop of the older position is not touched
+    EXPECT_EQ(1, f.s.count("PositionClose"));
+    EXPECT_EQ("1000", f.s.last<api::ClosePositionRequest>("PositionClose").quantity().value());
+    EXPECT(has(text, "open before the order"));
+}
+
+TEST(example_trading_stopped_before_the_buy_sends_nothing) {
+    Fake f;
+    simpleBroker(f);
+    sdk::CancellationToken stop;
+    stop.cancel();
+    const auto text = run(f, trading, stop);
+    EXPECT(has(text, "threw Stopped") && !has(text, "WARNING"));
+    for (const char* name : TRADES) EXPECT_EQ(0, f.s.count(name));
+}
+
+TEST(example_trading_stopped_after_the_buy_closes_once) {
+    for (const std::string when : {"OrderSend", "PositionModify"}) {
+        Fake f;
+        simpleBroker(f);
+        const auto simple = f.s.onTrade;
+        sdk::CancellationToken stop;
+        f.s.onTrade = [&, simple](const std::string& operation, int nth, api::Command* reply) {
+            if (operation == when) stop.cancel();
+            return simple(operation, nth, reply);
+        };
+        const auto text = run(f, trading, stop);
+        EXPECT(has(text, "is closed") && !has(text, "WARNING"));
+        EXPECT_EQ(1, f.s.count("OrderSend"));
+        EXPECT_EQ(1, f.s.count("PositionClose"));
+        EXPECT(f.s.positions.empty());
+    }
+}
+
+TEST(stop_on_signal_turns_ctrl_c_into_a_cancelled_token) {
+    static volatile std::sig_atomic_t old = 0;
+    const auto before = std::signal(SIGINT, [](int) { old = 1; });
+    {
+        examples::StopOnSignal stop;
+        EXPECT(!stop.stopped());
+        std::raise(SIGINT);
+        EXPECT(stop.stopped());
+        THROWN(examples::Stopped, stop.throwIfStopped());
+        EXPECT(mini::until([&] { return stop.token().cancelled(); }));
+        std::raise(SIGINT);  // a second Ctrl+C does not end the program either
+        std::raise(SIGTERM);
+        EXPECT_EQ(0, static_cast<int>(old));
+    }
+    std::raise(SIGINT);  // the earlier handler is back
+    EXPECT_EQ(1, static_cast<int>(old));
+    std::signal(SIGINT, before == SIG_ERR ? SIG_DFL : before);
+    EXPECT(!examples::StopOnSignal().stopped());  // an earlier signal does not count
 }
 
 namespace {
@@ -114,7 +239,7 @@ void setEnv(const char* name, const std::string& value) {
 }
 
 /// Runs the whole example, sign-in included, and returns its exit code.
-int whole(Fake& f, void (*example)(sdk::TradeLockerAccount&), const char* number) {
+int whole(Fake& f, void (*example)(sdk::TradeLockerAccount&, const sdk::CancellationToken&), const char* number) {
     setEnv("MRPC_API_KEY", "key-1");
     setEnv("TRADELOCKER_GRPC_SERVER", "http://" + f.address());
     setEnv("TRADELOCKER_ACCOUNT_NUMBER", number);
@@ -131,7 +256,8 @@ int whole(Fake& f, void (*example)(sdk::TradeLockerAccount&), const char* number
     return code;
 }
 
-void failing(sdk::TradeLockerAccount&) { throw std::runtime_error("mine"); }
+void failing(sdk::TradeLockerAccount&, const sdk::CancellationToken&) { throw std::runtime_error("mine"); }
+
 
 }  // namespace
 
@@ -141,6 +267,21 @@ TEST(examples_always_disconnect) {
     EXPECT_EQ(1, f.s.count("Disconnect"));
     EXPECT_EQ(1, whole(f, failing, "1001"));
     EXPECT_EQ(2, f.s.count("Disconnect"));
+    simpleBroker(f);
+    const auto simple = f.s.onTrade;
+    f.s.onTrade = [&, simple](const std::string& operation, int nth, api::Command* reply) {
+        if (operation == "PositionModify") std::raise(SIGINT);  // Ctrl+C while the stop loss is being set
+        return simple(operation, nth, reply);
+    };
+    EXPECT_EQ(130, whole(f, trading, "1001"));
+    EXPECT_EQ(3, f.s.count("Disconnect"));
+    EXPECT_EQ(1, f.s.count("PositionClose"));
+    EXPECT(f.s.positions.empty());
+    f.s.failConnects = 1;  // a connect without an answer is closed too
+    f.s.connectCode = grpc::StatusCode::UNAVAILABLE;
+    EXPECT_EQ(1, whole(f, quickstart, "1001"));
+    EXPECT_EQ(4, f.s.count("Disconnect"));
+    EXPECT_EQ(f.s.idsOf("Connect").back(), f.s.headersOf("Disconnect").id);
 }
 
 TEST(examples_refuse_live_accounts_and_unknown_numbers) {

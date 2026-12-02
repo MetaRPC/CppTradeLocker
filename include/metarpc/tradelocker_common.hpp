@@ -66,6 +66,8 @@ public:
     const std::string& str() const { return text_; }
     /// -1, 0 or 1.
     int sign() const;
+    /// a - b, exactly. Nothing when b is more than a, or one of them is negative.
+    static std::optional<Decimal> difference(const Decimal& a, const Decimal& b);
 
     /// Compares the numbers: "1.10" equals "1.1".
     friend bool operator==(const Decimal& a, const Decimal& b) { return a.canonical() == b.canonical(); }
@@ -89,7 +91,7 @@ public:
     StatusCode statusCode() const { return statusCode_; }
     /// The request id of the trade, when the exception comes from a trading call. Else empty.
     const std::string& clientRequestId() const { return clientRequestId_; }
-    /// The connection the trade was meant for, when the exception comes from a trading call. Else empty. Keep it private.
+    /// The connection, when the exception comes from a trading call or from connect(). Else empty. Keep it private. what() never shows it.
     const std::string& connectionId() const { return connectionId_; }
 
 private:
@@ -120,7 +122,8 @@ private:
     std::string operation_, cause_;
 };
 
-/// Lets one thread stop a call another thread is waiting for. Copies share the same state. It cannot be reused after cancel().
+/// Lets one thread stop what another thread is waiting for. Copies share the same state. It cannot be reused after cancel().
+/// Do not call it inside a signal handler: it takes a lock. examples/stop_on_signal.hpp shows how to stop on Ctrl+C.
 class CancellationToken {
 public:
     CancellationToken();
@@ -147,8 +150,10 @@ struct CallOptions {
     /// The connection to use. Nothing: the current one at the moment the call starts. Retries of the call stay on it.
     std::optional<std::string> connectionId;
     CancellationToken cancel;
-    /// Time limit of this call. Nothing: the call timeout of the account.
+    /// Time limit of this call, at most 24 hours. Nothing: the call timeout of the account.
     std::optional<std::chrono::milliseconds> timeout;
+    /// Internal: the account the connection stood for when the operation began.
+    std::shared_ptr<const std::string> pinnedAccount;
 };
 
 /// How to reach the service. Every field may stay empty.
@@ -160,9 +165,10 @@ struct Options {
     /// A GUID of your own, to use the same connection id on every run. Empty: a new GUID for every connection.
     /// A TRIAL key cannot choose: the service then makes the id.
     std::string id;
-    /// Time limit of one ordinary call.
+    /// Time limit of one ordinary call, at most 24 hours.
     std::chrono::milliseconds callTimeout{30000};
     /// A stream that gets no event for this long is dropped and subscribed again. The service sends something more often than that.
+    /// At most 24 hours.
     std::chrono::milliseconds streamSilence{45000};
     /// PEM text of the certificate authorities to trust. Empty: the ones gRPC finds.
     std::string rootCertificates;

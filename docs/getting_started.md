@@ -44,20 +44,29 @@ The password is sent once and the SDK does not keep it.
 `account.accounts()` lists the accounts of this sign-in. Show the number, the name and demo or live, and let the user choose one. The list can be empty.
 
 ```cpp
+DisconnectAtEnd disconnect(account, [](const std::vector<std::string>& ids) {
+    for (const auto& id : ids) std::cerr << "still connected: " << id << std::endl;
+});
 account.connect(chosen.account_id());
-DisconnectAtEnd disconnect(account, [](const std::exception& e) { std::cerr << "still connected: " << e.what() << std::endl; });
 ```
 
 !!! warning "It costs money while connected"
     An open connection is billed until you call `disconnect`. The first hour is the minimum. Closing your program, or `account.close()`, does not stop it.
-    `DisconnectAtEnd` disconnects at the end of a block, also after an error.
+    `DisconnectAtEnd` disconnects everything at the end of a block, also after an error. Make it before `connect`.
+
+!!! warning "Ctrl+C"
+    C++ ends the program at once on Ctrl+C or SIGTERM and runs no destructor. Then the connection stays open and billed, and a position may stay open.
+    Copy `examples/stop_on_signal.hpp`: it turns the signal into a cancelled token, so that your program can end in order.
+    Do not call the SDK inside a signal handler, also not `cancel()`: it takes a lock.
 
 `connect` fills `account.id()`, the connection id. Every later call sends it. Keep it private.
-The SDK makes a new id for every `connect`. When the answer of `connect` was lost, call it again with the same account: it asks for the same id, so no second connection is opened.
+The SDK makes a new id for every `connect`. When the answer of `connect` was lost, the connection may be open. Its id stays in `connectionIds()`, and the exception carries it.
+Call `connect` again with the same account: it asks for the same id, so no second connection is opened.
 Put your own GUID in `Options::id` to use the same id on every run.
 `connect` and the sign-in calls are never repeated by the SDK.
 
-Connecting again does **not** close the earlier connection. `account.connectionIds()` lists the open ones, and `account.disconnect(id)` closes one.
+Connecting again does **not** close the earlier connection. `account.connectionIds()` lists the ones that may be open. `account.disconnect(id)` closes one. `account.disconnectAll()` closes all, goes on after an error,
+and returns the ids that failed. Both wait 10 seconds at most for each connection and also work after `close()`.
 
 ## Trial
 

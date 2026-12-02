@@ -19,6 +19,8 @@
 | `OAUTH_PENDING` | the person has not finished the browser sign-in yet |
 | `OAUTH_ACCESS_DENIED` and other `OAUTH_` codes | the browser sign-in ended: begin again |
 | `SESSION_LIMIT_REACHED` | too many open connections: disconnect some |
+| `CONNECTION_CHANGED` | the connection id was used for another account meanwhile; nothing was sent |
+| `AMBIGUOUS_REQUEST_ID` | the request id was used on several connections: say which one you mean |
 | `CONNECTION_ID_IN_USE` | the id belongs to another account: use another GUID |
 | `TRIAL_EXPIRED`, `TRIAL_ACCOUNT_LIMIT` | the trial is over: use your own API key |
 | `RATE_LIMITED`, `AUTHORITY_BUSY` | wait and ask again |

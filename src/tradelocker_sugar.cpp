@@ -15,6 +15,7 @@ constexpr std::chrono::milliseconds POSITION_PAUSE{400};
 CallOptions callOf(const TradeOptions& options) {
     CallOptions call(options.cancel);
     call.connectionId = options.connectionId;
+    call.pinnedAccount = options.pinnedAccount;
     return call;
 }
 
@@ -22,77 +23,129 @@ void needPosition(const std::string& positionId) {
     if (positionId.empty()) throw std::invalid_argument("positionId is empty");
 }
 
+/// The size of a position, or nothing when it cannot be read.
+std::optional<Decimal> sizeOf(const api::Position& position) {
+    try {
+        return toDecimal(position.quantity());
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+}
+
 }  // namespace
 
-api::Command TradeLockerSugar::market(const std::string& symbol, const char* side, const Decimal& units, const TradeOptions& options) {
+TradeCommand TradeLockerSugar::market(const std::string& symbol, const char* side, const Decimal& units, const TradeOptions& options) {
     return service_.order(symbol, side, "market", units, std::nullopt, std::nullopt, std::nullopt, options);
 }
 
-api::Command TradeLockerSugar::buyMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options) { return market(symbol, "buy", units, options); }
+TradeCommand TradeLockerSugar::buyMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options) { return market(symbol, "buy", units, options); }
 
-api::Command TradeLockerSugar::sellMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options) { return market(symbol, "sell", units, options); }
+TradeCommand TradeLockerSugar::sellMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options) { return market(symbol, "sell", units, options); }
 
 MarketResult TradeLockerSugar::buyMarketAndWait(const std::string& symbol, const Decimal& units, const TradeOptions& options) { return marketAndWait(symbol, "buy", units, options); }
 
 MarketResult TradeLockerSugar::sellMarketAndWait(const std::string& symbol, const Decimal& units, const TradeOptions& options) { return marketAndWait(symbol, "sell", units, options); }
 
 MarketResult TradeLockerSugar::marketAndWait(const std::string& symbol, const char* side, const Decimal& units, TradeOptions options) {
-    MarketResult result;
-    result.connectionId = service_.account().core_->connectionFor(callOf(options));
-    options.connectionId = result.connectionId;  // for every step
-    options.clientRequestId = requestId(options.clientRequestId);
-    const CallOptions call = callOf(options);
     if (units.sign() <= 0) throw std::invalid_argument("quantity must be more than zero");
+    const auto core = service_.account().core_;
+    const CallOptions call = core->pin(callOf(options));  // for every step
+    MarketResult result;
+    result.connectionId = *call.connectionId;
+    options.connectionId = call.connectionId;
+    options.pinnedAccount = call.pinnedAccount;
+    options.clientRequestId = requestId(options.clientRequestId);
     const std::string symbolId(service_.symbol(symbol, call).id());
-    std::map<std::string, std::string> before;
+    std::map<std::string, api::Position> before;
     const auto earlier = service_.account().openedOrders(call);
-    for (const auto& position : earlier.positions()) before[std::string(position.id())] = std::string(position.quantity().value());
+    for (const auto& position : earlier.positions()) before[std::string(position.id())] = position;
 
+    // After the order was sent, whatever goes wrong leaves as TradeOutcomeUnknown with the request id.
+    const auto stop = [&](const std::string& why) {
+        throw MarketStopped(TradeOutcomeUnknown("OrderSend", options.clientRequestId, StatusCode::CANCELLED, why, result.connectionId), result);
+    };
+    const auto checkStop = [&] {
+        if (core->closing.cancelled()) stop("the account object was closed");
+        if (options.cancel.cancelled()) stop("stopped by the caller");
+    };
     WaitOptions wait;
     wait.connectionId = result.connectionId;
     wait.cancel = options.cancel;
     try {
-        result.command = market(symbol, side, units, options);
-        result.command = service_.waitForResult(result.command, wait);
+        result.command = market(symbol, side, units, options);  // a refusal leaves from here, as it is
     } catch (const TradeOutcomeUnknown& lost) {
-        // An error while asking must not look like a refusal of the order: then the outcome is still unknown.
-        std::optional<api::Command> found;
+        checkStop();
+        std::optional<TradeCommand> found;
         try {
             found = service_.resolveOutcome(lost, wait);
-        } catch (const ApiException&) {
+        } catch (const std::exception&) {  // an error while asking must not look like a refusal of the order
+            checkStop();
         }
         if (!found) throw lost;
         result.command = *found;
+    }
+    try {
+        result.command = service_.waitForResult(result.command, wait);
+    } catch (const WaitStopped& stopped) {
+        if (stopped.last()) result.command = *stopped.last();
+        stop(stopped.cause());
     } catch (const ApiException& error) {
-        if (result.command.ByteSizeLong() == 0) throw;  // the order was refused, or never sent
-        result.note = "The result could not be read (" + error.code() + "). A position may be open: check.";
-        return result;
+        stop("the result could not be read (" + error.code() + ")");
+    } catch (const std::exception& error) {
+        stop(std::string("the result could not be read (") + error.what() + ")");
     }
     if (result.command.state() == api::REJECTED || result.command.state() == api::EXPIRED_BEFORE_DISPATCH) {
-        result.note = "The order was not executed: " + std::string(api::CommandState_Name(result.command.state())) + " " + std::string(result.command.error_code());
+        result.note = "The order was not executed: " + std::string(api::CommandState_Name(result.command.state())) + " " + result.command.error_code();
+        checkStop();
         return result;
     }
     // A new position can take a moment to appear.
     for (int attempt = 1; attempt <= POSITION_TRIES; ++attempt) {
-        if (attempt > 1 && service_.account().core_->pause(POSITION_PAUSE, options.cancel)) break;
-        std::vector<api::Position> found;
+        if (attempt > 1) core->pause(POSITION_PAUSE, options.cancel);
+        checkStop();
+        std::vector<api::Position> found, otherSide;
         try {
             const auto now = service_.account().openedOrders(call);
             for (const auto& position : now.positions()) {
                 const auto old = before.find(std::string(position.id()));
-                const bool fits = !result.command.position_id().empty()
-                                      ? position.id() == result.command.position_id()
-                                      : position.symbol_id() == symbolId && position.side() == side && (old == before.end() || old->second != position.quantity().value());
-                if (fits) found.push_back(position);
+                const bool changed = old == before.end() || old->second.quantity().value() != position.quantity().value() || old->second.side() != position.side();
+                if (!result.command.position_id().empty()) {
+                    if (position.id() == result.command.position_id()) found.push_back(position);
+                } else if (changed && position.symbol_id() == symbolId) {
+                    if (position.side() == side) {
+                        found.push_back(position);
+                    } else if (old != before.end()) {  // the order went against an older position
+                        otherSide.push_back(position);
+                    }
+                }
             }
             result.note = "No position was found for this order.";
         } catch (const ApiException& error) {
+            checkStop();
+            if (error.code() == "CONNECTION_CHANGED") stop("the connection was connected to another account");
             result.note = "The positions could not be read (" + error.code() + ").";
             continue;
+        } catch (const std::exception& error) {
+            stop(std::string("the positions could not be read (") + error.what() + ")");
         }
+        if (found.empty()) found = otherSide;
         if (found.size() == 1) {
+            const auto old = before.find(std::string(found[0].id()));
             result.position = found[0];
+            result.existedBefore = old != before.end();
             result.note.clear();
+            const auto size = sizeOf(found[0]);
+            if (found[0].side() == side && size) {
+                if (!result.existedBefore) {
+                    result.filled = size;
+                } else if (old->second.side() == side) {
+                    const auto earlierSize = sizeOf(old->second);
+                    if (earlierSize) result.filled = Decimal::difference(*size, *earlierSize);
+                }
+            }
+            if (result.existedBefore) result.note = "This position was open before the order. It is not only from this order.";
+            if (!result.filled) result.note += (result.note.empty() ? "" : " ") + std::string("It is not clear how many units this order filled.");
+            checkStop();
             return result;
         }
         if (found.size() > 1) {
@@ -101,30 +154,31 @@ MarketResult TradeLockerSugar::marketAndWait(const std::string& symbol, const ch
         }
     }
     result.note += " A position may be open: check.";
+    checkStop();
     return result;
 }
 
-api::Command TradeLockerSugar::buyLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
+TradeCommand TradeLockerSugar::buyLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
                                   const std::optional<Decimal>& takeProfit, const TradeOptions& options) {
     return service_.order(symbol, "buy", "limit", units, price, stopLoss, takeProfit, options);
 }
 
-api::Command TradeLockerSugar::sellLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
+TradeCommand TradeLockerSugar::sellLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
                                    const std::optional<Decimal>& takeProfit, const TradeOptions& options) {
     return service_.order(symbol, "sell", "limit", units, price, stopLoss, takeProfit, options);
 }
 
-api::Command TradeLockerSugar::buyStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
+TradeCommand TradeLockerSugar::buyStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
                                  const std::optional<Decimal>& takeProfit, const TradeOptions& options) {
     return service_.order(symbol, "buy", "stop", units, price, stopLoss, takeProfit, options);
 }
 
-api::Command TradeLockerSugar::sellStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
+TradeCommand TradeLockerSugar::sellStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss,
                                   const std::optional<Decimal>& takeProfit, const TradeOptions& options) {
     return service_.order(symbol, "sell", "stop", units, price, stopLoss, takeProfit, options);
 }
 
-api::Command TradeLockerSugar::protect(const std::string& positionId, const std::optional<Decimal>& stopLoss, const std::optional<Decimal>& takeProfit,
+TradeCommand TradeLockerSugar::protect(const std::string& positionId, const std::optional<Decimal>& stopLoss, const std::optional<Decimal>& takeProfit,
                                  const TradeOptions& options) {
     needPosition(positionId);
     if (!stopLoss && !takeProfit) throw std::invalid_argument("give a stop loss, a take profit or both");
@@ -139,7 +193,7 @@ api::Command TradeLockerSugar::protect(const std::string& positionId, const std:
     return service_.account().positionModify(request, callOf(options));
 }
 
-api::Command TradeLockerSugar::clearProtection(const std::string& positionId, bool stopLoss, bool takeProfit, const TradeOptions& options) {
+TradeCommand TradeLockerSugar::clearProtection(const std::string& positionId, bool stopLoss, bool takeProfit, const TradeOptions& options) {
     needPosition(positionId);
     if (!stopLoss && !takeProfit) throw std::invalid_argument("nothing to clear");
     api::ModifyPositionRequest request;
@@ -150,29 +204,30 @@ api::Command TradeLockerSugar::clearProtection(const std::string& positionId, bo
     return service_.account().positionModify(request, callOf(options));
 }
 
-api::Command TradeLockerSugar::close(const std::string& positionId, const std::optional<Decimal>& units, const TradeOptions& options) {
+TradeCommand TradeLockerSugar::close(const std::string& positionId, const std::optional<Decimal>& units, const TradeOptions& options) {
     needPosition(positionId);
     if (units && units->sign() <= 0) throw std::invalid_argument("units must be more than zero");
+    const CallOptions call = service_.account().core_->pin(callOf(options));  // for reading the position and for closing it
     TradeOptions fixed = options;
-    fixed.connectionId = service_.account().core_->connectionFor(callOf(options));  // for reading the position and for closing it
+    fixed.connectionId = call.connectionId;
+    fixed.pinnedAccount = call.pinnedAccount;
     fixed.clientRequestId = requestId(options.clientRequestId);
     if (units) return closeWith(positionId, dec(*units), fixed);
+    std::optional<api::DecimalValue> size;
     try {
-        const auto open = service_.positions(std::nullopt, callOf(fixed));
+        const auto open = service_.positions(std::nullopt, call);
         for (const auto& position : open) {
-            if (position.id() != positionId) continue;
-            if (position.quantity().value().empty()) throw ApiException("POSITION_SIZE_UNKNOWN", "POSITION_SIZE_UNKNOWN: " + positionId, StatusCode::FAILED_PRECONDITION);
-            return closeWith(positionId, position.quantity(), fixed);
+            if (position.id() == positionId) size = position.quantity();
         }
-        throw ApiException("POSITION_NOT_FOUND", "POSITION_NOT_FOUND: " + positionId, StatusCode::NOT_FOUND);
-    } catch (const TradeOutcomeUnknown&) {
-        throw;
-    } catch (const ApiException& error) {
+        if (!size) throw ApiException("POSITION_NOT_FOUND", "POSITION_NOT_FOUND: " + positionId, StatusCode::NOT_FOUND);
+        if (size->value().empty()) throw ApiException("POSITION_SIZE_UNKNOWN", "POSITION_SIZE_UNKNOWN: " + positionId, StatusCode::FAILED_PRECONDITION);
+    } catch (const ApiException& error) {  // nothing was sent
         throw ApiException(error.code(), error.message(), error.statusCode(), fixed.clientRequestId, *fixed.connectionId);
     }
+    return closeWith(positionId, *size, fixed);
 }
 
-api::Command TradeLockerSugar::closeWith(const std::string& positionId, const api::DecimalValue& quantity, const TradeOptions& options) {
+TradeCommand TradeLockerSugar::closeWith(const std::string& positionId, const api::DecimalValue& quantity, const TradeOptions& options) {
     api::ClosePositionRequest request;
     request.set_client_request_id(options.clientRequestId);
     request.set_position_id(positionId);
@@ -181,8 +236,8 @@ api::Command TradeLockerSugar::closeWith(const std::string& positionId, const ap
 }
 
 std::vector<CloseResult> TradeLockerSugar::closeAll(const std::optional<std::string>& symbol, const CallOptions& options) {
-    CallOptions call = options;
-    call.connectionId = service_.account().core_->connectionFor(options);  // for the list and for every close
+    const auto core = service_.account().core_;
+    const CallOptions call = core->pin(options);  // for the list and for every close
     const auto open = service_.positions(symbol, call);
     std::vector<CloseResult> results;
     for (const auto& position : open) {
@@ -190,13 +245,23 @@ std::vector<CloseResult> TradeLockerSugar::closeAll(const std::optional<std::str
         one.positionId = std::string(position.id());
         results.push_back(one);
     }
+    std::string lastId;
+    // A stop of the caller is never swallowed by a normal return.
+    const auto checkStop = [&] {
+        const bool closed = core->closing.cancelled();
+        if (!closed && !options.cancel.cancelled()) return;
+        const char* why = closed ? "the account object was closed" : "stopped by the caller";
+        if (lastId.empty()) throw ApiException(closed ? "CLIENT_CLOSED" : "CANCELLED", std::string(why) + ". Nothing was sent.", StatusCode::CANCELLED, {}, *call.connectionId);
+        throw CloseAllStopped(TradeOutcomeUnknown("PositionClose", lastId, StatusCode::CANCELLED, why, *call.connectionId), results);
+    };
     for (std::size_t i = 0; i < open.size(); ++i) {
+        checkStop();
         CloseResult& one = results[i];
-        if (options.cancel.cancelled()) break;
         TradeOptions trade;
         trade.connectionId = call.connectionId;
+        trade.pinnedAccount = call.pinnedAccount;
         trade.cancel = options.cancel;
-        trade.clientRequestId = one.clientRequestId = newRequestId();
+        trade.clientRequestId = one.clientRequestId = lastId = newRequestId();
         one.attempted = true;
         try {
             one.command = closeWith(one.positionId, open[i].quantity(), trade);
@@ -208,9 +273,13 @@ std::vector<CloseResult> TradeLockerSugar::closeAll(const std::optional<std::str
             one.error = error;
         } catch (const std::invalid_argument& error) {  // the size of the position cannot be used; nothing was sent
             one.error = ApiException("POSITION_SIZE_UNKNOWN", error.what(), StatusCode::FAILED_PRECONDITION, one.clientRequestId, *call.connectionId);
+        } catch (const std::exception& error) {  // something inside this program, before the close was sent: the earlier results must not be lost
+            one.error = ApiException("INTERNAL", error.what(), StatusCode::INTERNAL, one.clientRequestId, *call.connectionId);
         }
+        checkStop();
         if (one.outcomeUnknown) break;
     }
+    checkStop();
     return results;
 }
 

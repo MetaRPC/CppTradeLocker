@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace metarpc {
@@ -14,13 +15,28 @@ namespace tradelocker {
 /// What became of a market order.
 struct MarketResult {
     /// The last state of the order.
-    api::Command command;
+    TradeCommand command;
     /// The position it opened or changed, with its real size. Nothing: no position was found, see `note`.
     std::optional<api::Position> position;
-    /// Why there is no position, in words. Unless the order was refused, a position may still be open: check.
+    /// True when the position was there before the order (the account adds orders of one symbol together). Then it is not only yours to close or protect.
+    bool existedBefore = false;
+    /// The units this order filled. Nothing: cannot tell.
+    std::optional<Decimal> filled;
+    /// What is not clear, in words. Unless the order was refused, a position may be open: check.
     std::string note;
-    /// The connection the order was sent on.
+    /// The connection the order was sent on. Keep it private.
     std::string connectionId;
+};
+
+/// The order was sent, and then the helper was stopped (cancelled, the account was closed) or could not find out what happened.
+/// clientRequestId() and result() say what is known so far. Nothing was sent again.
+class MarketStopped : public TradeOutcomeUnknown {
+public:
+    MarketStopped(const TradeOutcomeUnknown& why, MarketResult result) : TradeOutcomeUnknown(why), result_(std::make_shared<const MarketResult>(std::move(result))) {}
+    const MarketResult& result() const { return *result_; }
+
+private:
+    std::shared_ptr<const MarketResult> result_;
 };
 
 /// What became of one position in closeAll().
@@ -31,11 +47,22 @@ struct CloseResult {
     /// False: closeAll() stopped before this position, and nothing was sent for it.
     bool attempted = false;
     /// The answer. Its state can be REJECTED or EXECUTION_UNKNOWN.
-    std::optional<api::Command> command;
+    std::optional<TradeCommand> command;
     /// The error, when there is no answer.
     std::optional<ApiException> error;
     /// True when nobody knows whether the position was closed. Ask resolveOutcome, then check the positions.
     bool outcomeUnknown = false;
+};
+
+/// closeAll() was stopped by the caller after it had begun. results() holds everything it did.
+class CloseAllStopped : public TradeOutcomeUnknown {
+public:
+    CloseAllStopped(const TradeOutcomeUnknown& why, std::vector<CloseResult> results)
+        : TradeOutcomeUnknown(why), results_(std::make_shared<const std::vector<CloseResult>>(std::move(results))) {}
+    const std::vector<CloseResult>& results() const { return *results_; }
+
+private:
+    std::shared_ptr<const std::vector<CloseResult>> results_;
 };
 
 /// One-line trading helpers on top of TradeLockerService. What you pass to the constructor must live longer than this object.
@@ -48,46 +75,48 @@ public:
     TradeLockerService& service() const { return service_; }
 
     /// Buys at market. The answer can be SUBMITTED, without a position id: buyMarketAndWait() waits for the result.
-    api::Command buyMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
+    TradeCommand buyMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
     /// Sells at market. See buyMarket().
-    api::Command sellMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
-    /// Buys at market, waits for the result and finds the position. The order is sent once. A lost answer is asked about; when nobody knows what happened
-    /// it throws TradeOutcomeUnknown. COMPLETED does not mean "fully filled": look at the size of the position.
+    TradeCommand sellMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
+    /// Buys at market, waits for the result and finds the position. The order is sent once. A lost answer is asked about; when nobody knows what happened it
+    /// throws TradeOutcomeUnknown. COMPLETED does not mean "fully filled": look at `filled` and at the size of the position.
+    /// When you stop it after the order was sent it throws MarketStopped, which holds what is known.
     MarketResult buyMarketAndWait(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
     /// The same for a sale.
     MarketResult sellMarketAndWait(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
     /// Places a buy limit.
-    api::Command buyLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
+    TradeCommand buyLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
                           const std::optional<Decimal>& takeProfit = std::nullopt, const TradeOptions& options = {});
     /// Places a sell limit.
-    api::Command sellLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
+    TradeCommand sellLimit(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
                            const std::optional<Decimal>& takeProfit = std::nullopt, const TradeOptions& options = {});
     /// Places a buy stop.
-    api::Command buyStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
+    TradeCommand buyStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
                          const std::optional<Decimal>& takeProfit = std::nullopt, const TradeOptions& options = {});
     /// Places a sell stop.
-    api::Command sellStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
+    TradeCommand sellStop(const std::string& symbol, const Decimal& units, const Decimal& price, const std::optional<Decimal>& stopLoss = std::nullopt,
                           const std::optional<Decimal>& takeProfit = std::nullopt, const TradeOptions& options = {});
 
-    /// Sets the stop loss and/or take profit of a position. A value left out is not changed.
-    api::Command protect(const std::string& positionId, const std::optional<Decimal>& stopLoss, const std::optional<Decimal>& takeProfit = std::nullopt,
+    /// Sets the stop loss and/or take profit of a whole position. A value left out is not changed.
+    TradeCommand protect(const std::string& positionId, const std::optional<Decimal>& stopLoss, const std::optional<Decimal>& takeProfit = std::nullopt,
                          const TradeOptions& options = {});
     /// Removes the stop loss and/or take profit of a position.
-    api::Command clearProtection(const std::string& positionId, bool stopLoss = true, bool takeProfit = true, const TradeOptions& options = {});
+    TradeCommand clearProtection(const std::string& positionId, bool stopLoss = true, bool takeProfit = true, const TradeOptions& options = {});
     /// A price here would mean "true". Use protect() to set a price.
-    api::Command clearProtection(const std::string& positionId, const char* stopLoss, bool takeProfit = true, const TradeOptions& options = {}) = delete;
-    /// Closes a position, or part of it. Without `units` it first reads the size of the position and then closes all of it.
-    /// A position that is not open gives an ApiException with the code POSITION_NOT_FOUND, and nothing is sent.
-    api::Command close(const std::string& positionId, const std::optional<Decimal>& units = std::nullopt, const TradeOptions& options = {});
-    /// Closes every open position (of one symbol when given), one after another, and says for each one what happened. Once it has begun it does not throw.
-    /// It stops after a close whose outcome is unknown; the positions after that are in the result with attempted = false.
+    TradeCommand clearProtection(const std::string& positionId, const char* stopLoss, bool takeProfit = true, const TradeOptions& options = {}) = delete;
+    /// Closes a position, or part of it. Without `units` it first reads the size of the position and then closes ALL of it, also units that were there before
+    /// your order. A position that is not open gives an ApiException with the code POSITION_NOT_FOUND, and nothing is sent.
+    TradeCommand close(const std::string& positionId, const std::optional<Decimal>& units = std::nullopt, const TradeOptions& options = {});
+    /// Closes every open position (of one symbol when given), one after another, and says for each one what happened.
+    /// It goes on after a refusal. It stops after a close whose outcome is unknown; the positions after that are in the result with attempted = false.
     /// An answer is not the end: the state can be SUBMITTED. Wait for it, or read the positions again.
+    /// When you stop it after it has sent something it throws CloseAllStopped, which holds every result.
     std::vector<CloseResult> closeAll(const std::optional<std::string>& symbol = std::nullopt, const CallOptions& options = {});
 
 private:
-    api::Command market(const std::string& symbol, const char* side, const Decimal& units, const TradeOptions& options);
+    TradeCommand market(const std::string& symbol, const char* side, const Decimal& units, const TradeOptions& options);
     MarketResult marketAndWait(const std::string& symbol, const char* side, const Decimal& units, TradeOptions options);
-    api::Command closeWith(const std::string& positionId, const api::DecimalValue& quantity, const TradeOptions& options);
+    TradeCommand closeWith(const std::string& positionId, const api::DecimalValue& quantity, const TradeOptions& options);
     std::unique_ptr<TradeLockerService> owned_;
     TradeLockerService& service_;
 };

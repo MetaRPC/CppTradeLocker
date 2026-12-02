@@ -4,6 +4,7 @@
 #include "metarpc/tradelocker_account.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,19 +29,34 @@ struct TradeOptions {
     std::optional<std::string> connectionId;
     /// Stops waiting for the answer. The trade may still happen, so this gives TradeOutcomeUnknown.
     CancellationToken cancel;
+    /// Internal: the account the connection stood for when the operation began.
+    std::shared_ptr<const std::string> pinnedAccount;
 };
 
 /// How to wait for the result of a trade.
 struct WaitOptions {
+    /// More than zero, at most 24 hours.
     std::chrono::milliseconds timeout{45000};
-    /// The connection the trade was sent on. Nothing: the account remembers it.
+    /// The connection the trade was sent on. Nothing: the answer knows it, or the account remembers it.
     std::optional<std::string> connectionId;
     CancellationToken cancel;
 };
 
+/// Waiting was stopped by the caller (cancelled, or the account was closed). The trade itself was sent and may have happened.
+class WaitStopped : public TradeOutcomeUnknown {
+public:
+    WaitStopped(const TradeOutcomeUnknown& why, std::optional<TradeCommand> last) : TradeOutcomeUnknown(why), last_(std::move(last)) {}
+    /// The newest answer, when there is one. Its state can even be final.
+    const std::optional<TradeCommand>& last() const { return last_; }
+
+private:
+    std::optional<TradeCommand> last_;
+};
+
 /// Plain values on top of TradeLockerAccount. The account must live longer than the service.
 ///
-/// Every operation stays on the connection it started on, also when another thread connects another account meanwhile.
+/// Every operation stays on the connection and the account it started on, also when another thread connects another account meanwhile.
+/// When the connection id stands for another account by then, the operation ends with CONNECTION_CHANGED and sends nothing more.
 class TradeLockerService {
 public:
     explicit TradeLockerService(TradeLockerAccount& account) : account_(account) {}
@@ -54,7 +70,8 @@ public:
     std::optional<Decimal> equity(const CallOptions& options = {});
 
     /// Finds an instrument by name (for example EURUSD) or id. First the exact name, then a name that differs only in upper and lower case, then the id.
-    /// When several names fit it throws SYMBOL_AMBIGUOUS. The list is kept per connection, and read once more when a symbol is not found.
+    /// When several names fit it throws SYMBOL_AMBIGUOUS. The list is kept until the next connect() or disconnect() of the connection, and read once more when
+    /// a symbol is not found.
     api::Instrument symbol(const std::string& nameOrId, const CallOptions& options = {});
     /// Finds an instrument by its id only.
     api::Instrument symbolById(const std::string& id, const CallOptions& options = {});
@@ -65,7 +82,7 @@ public:
 
     /// Places an order. Sent exactly once.
     /// `side` is buy or sell, `type` is market, limit or stop, `quantity` is in UNITS. Limit and stop orders need a price, market orders have none.
-    api::Command order(const std::string& symbol, const std::string& side, const std::string& type, const Decimal& quantity,
+    TradeCommand order(const std::string& symbol, const std::string& side, const std::string& type, const Decimal& quantity,
                        const std::optional<Decimal>& price = std::nullopt, const std::optional<Decimal>& stopLoss = std::nullopt,
                        const std::optional<Decimal>& takeProfit = std::nullopt, const TradeOptions& options = {});
 
@@ -75,29 +92,39 @@ public:
     /// When the time is over it returns the last command it saw, for example SUBMITTED or EXECUTION_UNKNOWN. That is neither success nor failure: check the
     /// positions and orders. A limit or stop order stays SUBMITTED while it waits at the broker, so for one the wait ends as soon as its order id is known.
     /// COMPLETED means "processing finished", not "fully filled": read the real size from the position.
-    api::Command waitForResult(const api::Command& command, const WaitOptions& options = {});
+    /// Cancelling always ends in WaitStopped, never in a normal return.
+    TradeCommand waitForResult(const TradeCommand& command, const WaitOptions& options = {});
+    /// The same for a raw message. It does not know its connection: when its request id was used on several, this throws AMBIGUOUS_REQUEST_ID.
+    TradeCommand waitForResult(const api::Command& command, const WaitOptions& options = {});
     /// The same for an operation and a request id you kept. Throws when the service has no record or could not be asked in time.
-    api::Command waitForResult(const std::string& operation, const std::string& clientRequestId, const WaitOptions& options = {});
+    TradeCommand waitForResult(const std::string& operation, const std::string& clientRequestId, const WaitOptions& options = {});
 
     /// Asks what became of a trade whose answer was lost. It waits like waitForResult and never sends the trade again.
     ///
     /// Nothing means the service has no record of it on the connection it was sent on. That alone does not prove that nothing happened: check the positions.
     /// When the service cannot be reached in time it throws `lost` again. The state may still be EXECUTION_UNKNOWN, which is neither success nor failure.
-    std::optional<api::Command> resolveOutcome(const TradeOutcomeUnknown& lost, const WaitOptions& options = {});
+    std::optional<TradeCommand> resolveOutcome(const TradeOutcomeUnknown& lost, const WaitOptions& options = {});
     /// The same for a command, for example one with the state EXECUTION_UNKNOWN.
-    std::optional<api::Command> resolveOutcome(const api::Command& command, const WaitOptions& options = {});
+    std::optional<TradeCommand> resolveOutcome(const TradeCommand& command, const WaitOptions& options = {});
+    /// The same for a raw message, see waitForResult.
+    std::optional<TradeCommand> resolveOutcome(const api::Command& command, const WaitOptions& options = {});
 
 private:
     friend class TradeLockerSugar;
     struct Wait;
-    using SymbolList = std::shared_ptr<const std::vector<api::Instrument>>;
-    SymbolList symbolList(const std::string& connectionId, bool again, const CallOptions& options);
+    struct KeptSymbols {
+        std::uint64_t opened = 0;  // the Connect or Disconnect of the connection this list belongs to
+        std::shared_ptr<const std::vector<api::Instrument>> list;
+    };
+    std::shared_ptr<const std::vector<api::Instrument>> keptSymbols(const std::string& connectionId);
+    std::shared_ptr<const std::vector<api::Instrument>> readSymbols(const CallOptions& pinned);
     template <class Find>
     api::Instrument findSymbol(const std::string& what, const CallOptions& options, Find find);
+    TradeCommand waitOn(const std::string& connectionId, const api::Command& command, const WaitOptions& options);
 
     TradeLockerAccount& account_;
     std::mutex mutex_;
-    std::map<std::string, SymbolList> symbols_;  // per connection id: symbol ids of one account mean nothing on another
+    std::map<std::string, KeptSymbols> symbols_;  // per connection id: symbol ids of one account mean nothing on another
 };
 
 }  // namespace tradelocker

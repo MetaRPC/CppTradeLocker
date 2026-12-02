@@ -10,14 +10,17 @@ TradeLockerService service(account);
 TradeLockerSugar sugar(service);
 
 MarketResult bought = sugar.buyMarketAndWait("EURUSD", 1000);   // send, wait for the result, find the position
-if (!bought.position) {
-    std::cout << "WARNING: " << bought.note << std::endl;         // a position may be open: check
+if (!bought.position || bought.existedBefore || !bought.filled) {
+    std::cout << "WARNING: " << bought.note << std::endl;         // check your positions before you do anything else
     return;
 }
 const std::string id = bought.position->id();
 service.waitForResult(sugar.protect(id, "1.05"));                 // stop loss
-service.waitForResult(sugar.close(id));
+service.waitForResult(sugar.close(id, *bought.filled));           // only the units this order bought
 ```
+
+`examples/trading.cpp` is the full flow: it does not start when the symbol already has a position, it still tries once to close when the stop loss is refused,
+it handles Ctrl+C, and on every way out it prints a warning unless the position is known to be closed.
 
 An answer can be `SUBMITTED`, without a position id. Never use `command.position_id()` before you waited for the result.
 On TradeLocker every accepted order answers `SUBMITTED` first. The position id comes later.
@@ -67,3 +70,4 @@ A token that was already cancelled before the order was sent gives an `ApiExcept
 
 Every trade carries a `client_request_id` of 8 to 100 characters (`A-Z a-z 0-9 _ -`). The SDK makes one when you give none.
 The same id on the same connection is never executed twice. On another connection it is a new order.
+When you used one id on several connections, say which one you mean (`WaitOptions::connectionId`). Else you get `AMBIGUOUS_REQUEST_ID`; the SDK never guesses.

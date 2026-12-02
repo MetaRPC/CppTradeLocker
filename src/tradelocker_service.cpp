@@ -26,12 +26,6 @@ std::string lower(std::string text) {
     return text;
 }
 
-/// `options` fixed to one connection.
-CallOptions on(const std::string& connectionId, CallOptions options) {
-    options.connectionId = connectionId;
-    return options;
-}
-
 bool isFinal(api::CommandState state) { return state == api::COMPLETED || state == api::REJECTED || state == api::EXPIRED_BEFORE_DISPATCH; }
 
 /// Worth asking again: the service is briefly away or busy, or the link broke.
@@ -55,6 +49,10 @@ bool isNoRecord(const grpc::Status& status) {
     return status.error_code() == grpc::StatusCode::NOT_FOUND && status.error_message().compare(0, 17, "Command not found") == 0;
 }
 
+void needCommand(const api::Command& command) {
+    if (command.operation().empty() || command.client_request_id().empty()) throw std::invalid_argument("the command has no operation or no request id");
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- values
@@ -65,20 +63,24 @@ std::optional<Decimal> TradeLockerService::equity(const CallOptions& options) { 
 
 // ---------------------------------------------------------------- symbols
 
-TradeLockerService::SymbolList TradeLockerService::symbolList(const std::string& connectionId, bool again, const CallOptions& options) {
-    if (!again) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto kept = symbols_.find(connectionId);
-        if (kept != symbols_.end()) return kept->second;
-    }
-    const auto reply = account_.symbols(on(connectionId, options));
+/// The kept list, when it still belongs to what the connection id stands for now.
+std::shared_ptr<const std::vector<api::Instrument>> TradeLockerService::keptSymbols(const std::string& connectionId) {
+    const std::uint64_t opened = account_.core_->identityOf(connectionId).opened;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto kept = symbols_.find(connectionId);
+    return kept != symbols_.end() && kept->second.opened == opened ? kept->second.list : nullptr;
+}
+
+std::shared_ptr<const std::vector<api::Instrument>> TradeLockerService::readSymbols(const CallOptions& pinned) {
+    const std::uint64_t opened = account_.core_->identityOf(*pinned.connectionId).opened;  // asked first: a list read across a Connect is not kept as a new one
+    const auto reply = account_.symbols(pinned);
     auto list = std::make_shared<const std::vector<api::Instrument>>(reply.instruments().begin(), reply.instruments().end());
     std::lock_guard<std::mutex> lock(mutex_);
     if (list->empty()) {
-        symbols_.erase(connectionId);  // an empty list is never kept
+        symbols_.erase(*pinned.connectionId);  // an empty list is never kept
     } else {
-        if (symbols_.size() >= KEPT_SYMBOL_LISTS && symbols_.count(connectionId) == 0) symbols_.clear();
-        symbols_[connectionId] = list;
+        if (symbols_.size() >= KEPT_SYMBOL_LISTS && symbols_.count(*pinned.connectionId) == 0) symbols_.clear();
+        symbols_[*pinned.connectionId] = KeptSymbols{opened, list};
     }
     return list;
 }
@@ -86,16 +88,13 @@ TradeLockerService::SymbolList TradeLockerService::symbolList(const std::string&
 /// Looks in the kept list first, and in a fresh one when that does not hold the symbol.
 template <class Find>
 api::Instrument TradeLockerService::findSymbol(const std::string& what, const CallOptions& options, Find find) {
-    const std::string connectionId = account_.core_->connectionFor(options);
+    const CallOptions pinned = account_.core_->pin(options);
     if (what.empty()) throw std::invalid_argument("symbol is empty");
-    bool kept = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        kept = symbols_.count(connectionId) != 0;
-    }
-    for (const bool again : {false, true}) {
-        if (again && !kept) break;
-        const SymbolList list = symbolList(connectionId, again, options);
+    const auto kept = keptSymbols(*pinned.connectionId);
+    for (const bool fresh : {false, true}) {
+        if (!fresh && !kept) continue;
+        const auto list = fresh ? readSymbols(pinned) : kept;
+        account_.core_->requireSameAccount(pinned);  // the list must be the one of the account this operation started on
         const std::vector<const api::Instrument*> found = find(*list);
         if (found.size() == 1) return *found[0];
         if (found.size() > 1) {
@@ -131,15 +130,15 @@ api::Instrument TradeLockerService::symbolById(const std::string& id, const Call
 }
 
 BidAsk TradeLockerService::quote(const std::string& symbol, const CallOptions& options) {
-    const CallOptions fixed = on(account_.core_->connectionFor(options), options);
-    const auto q = account_.quote(std::string(this->symbol(symbol, fixed).id()), fixed);
+    const CallOptions pinned = account_.core_->pin(options);
+    const auto q = account_.quote(std::string(this->symbol(symbol, pinned).id()), pinned);
     return BidAsk{toDecimal(q.bid()), toDecimal(q.ask())};
 }
 
 std::vector<api::Position> TradeLockerService::positions(const std::optional<std::string>& symbol, const CallOptions& options) {
-    const CallOptions fixed = on(account_.core_->connectionFor(options), options);
-    const std::string wanted = symbol ? std::string(this->symbol(*symbol, fixed).id()) : std::string();
-    const auto snapshot = account_.openedOrders(fixed);
+    const CallOptions pinned = account_.core_->pin(options);
+    const std::string wanted = symbol ? std::string(this->symbol(*symbol, pinned).id()) : std::string();
+    const auto snapshot = account_.openedOrders(pinned);
     std::vector<api::Position> found;
     for (const auto& position : snapshot.positions()) {
         if (!symbol || position.symbol_id() == wanted) found.push_back(position);
@@ -149,7 +148,7 @@ std::vector<api::Position> TradeLockerService::positions(const std::optional<std
 
 // ---------------------------------------------------------------- orders
 
-api::Command TradeLockerService::order(const std::string& symbol, const std::string& side, const std::string& type, const Decimal& quantity,
+TradeCommand TradeLockerService::order(const std::string& symbol, const std::string& side, const std::string& type, const Decimal& quantity,
                                  const std::optional<Decimal>& price, const std::optional<Decimal>& stopLoss, const std::optional<Decimal>& takeProfit,
                                  const TradeOptions& options) {
     if (side != "buy" && side != "sell") throw std::invalid_argument("side must be buy or sell");
@@ -163,8 +162,8 @@ api::Command TradeLockerService::order(const std::string& symbol, const std::str
     if (symbol.empty()) throw std::invalid_argument("symbol is empty");
     CallOptions call(options.cancel);
     call.connectionId = options.connectionId;
-    const std::string connectionId = account_.core_->connectionFor(call);  // for the lookup and for the trade
-    call.connectionId = connectionId;
+    call.pinnedAccount = options.pinnedAccount;
+    call = account_.core_->pin(call);  // for the lookup and for the trade
     api::PlaceOrderRequest request;
     request.set_client_request_id(requestId(options.clientRequestId));
     request.set_side(side);
@@ -176,94 +175,115 @@ api::Command TradeLockerService::order(const std::string& symbol, const std::str
     try {
         request.set_symbol_id(this->symbol(symbol, call).id());
     } catch (const ApiException& error) {  // nothing was sent
-        throw ApiException(error.code(), error.message(), error.statusCode(), std::string(request.client_request_id()), connectionId);
+        throw ApiException(error.code(), error.message(), error.statusCode(), std::string(request.client_request_id()), *call.connectionId);
     }
     return account_.orderSend(request, call);
 }
 
 // ---------------------------------------------------------------- waiting
 
-/// Asks GetCommand again and again on one connection.
+/// Asks GetCommand again and again on one connection. A stop of the caller leaves as WaitStopped.
 struct TradeLockerService::Wait {
     enum class End { Answered, NoRecord, Unreachable, Refused };
     End end = End::Unreachable;
-    std::optional<api::Command> last;  // the newest answer
+    std::optional<TradeCommand> last;  // the newest answer
     std::optional<ApiException> error;
 
-    Wait(TradeLockerAccount& account, const std::string& operation, const std::string& clientRequestId, const std::string& connectionId, bool resting, const WaitOptions& options) {
-        const AccountCore& core = *account.core_;
+    Wait(TradeLockerAccount& account, const std::string& operation, const std::string& clientRequestId, const std::string& connectionId, const std::optional<TradeCommand>& known,
+         const WaitOptions& options) {
+        needTime(options.timeout, "the timeout of the wait");
+        const auto core = account.core_;
+        const auto sent = core->sentOn(connectionId, operation, clientRequestId);
+        const bool resting = sent && sent->resting;
+        const auto enough = [&](const api::Command& command) {
+            const auto& kind = command.confirmed_order().type();
+            const bool waitsAtBroker = resting || (operation == "OrderSend" && (kind == "limit" || kind == "stop"));
+            return isFinal(command.state()) || (waitsAtBroker && command.state() == api::SUBMITTED && !command.order_id().empty());
+        };
+        const auto stopped = [&](const char* why) {
+            throw WaitStopped(TradeOutcomeUnknown(operation, clientRequestId, StatusCode::CANCELLED, why, connectionId), last ? last : known);
+        };
+        const auto checkStop = [&] {
+            if (core->closing.cancelled()) stopped("the account object was closed");
+            if (options.cancel.cancelled()) stopped("stopped by the caller");
+        };
         const auto until = Clock::now() + options.timeout;
         std::optional<Clock::time_point> missing;
         milliseconds pause = FIRST_POLL;
+        checkStop();
+        if (known && enough(*known)) {
+            last = known;
+            end = End::Answered;
+            return;
+        }
         for (;;) {
-            if (core.closing.cancelled()) throw ApiException("CLIENT_CLOSED", "This account object is closed.", StatusCode::CANCELLED, clientRequestId, connectionId);
-            if (options.cancel.cancelled()) throw ApiException("CANCELLED", "Waiting for the result was cancelled.", StatusCode::CANCELLED, clientRequestId, connectionId);
             CallOptions call(options.cancel);
             const auto left = std::chrono::duration_cast<milliseconds>(until - Clock::now());
-            call.timeout = std::min({core.timeout(), LONGEST_QUESTION, std::max(left, FIRST_POLL)});
+            call.timeout = std::min({core->timeout(), LONGEST_QUESTION, std::max(left, FIRST_POLL)});
             api::GetCommandRequest request;
             request.set_operation(operation);
             request.set_client_request_id(clientRequestId);
             api::Command reply;
-            const grpc::Status status = core.call(*core.trading, &api::TradingHelper::Stub::GetCommand, request, reply, connectionId, call);
+            const grpc::Status status = core->call(*core->trading, &api::TradingHelper::Stub::GetCommand, request, reply, connectionId, call);
             if (status.ok()) {
-                last = reply;
+                last = TradeCommand(reply, connectionId);
                 missing.reset();
                 end = End::Answered;
-                const auto& kind = reply.confirmed_order().type();
-                const bool waitsAtBroker = resting || (operation == "OrderSend" && (kind == "limit" || kind == "stop"));
-                if (isFinal(reply.state()) || (waitsAtBroker && reply.state() == api::SUBMITTED && !reply.order_id().empty())) return;
-            } else if (core.closing.cancelled() || options.cancel.cancelled()) {
-                continue;  // the top of the loop says which
-            } else if (isNoRecord(status)) {
-                error = errorOf(status, clientRequestId, connectionId);
-                if (!last) end = End::NoRecord;
-                if (!missing) missing = Clock::now();
-                if (!last && Clock::now() - *missing >= NO_RECORD_WAIT) return;  // a late record had its chance
-            } else if (askAgain(status)) {
-                error = errorOf(status, clientRequestId, connectionId);
-                if (!last) end = End::Unreachable;
+                checkStop();  // also when the answer is final: a stop is never swallowed by a normal return
+                if (enough(reply)) return;
             } else {
+                checkStop();
                 error = errorOf(status, clientRequestId, connectionId);
-                end = End::Refused;
-                return;
+                if (isNoRecord(status)) {
+                    if (!last) end = End::NoRecord;
+                    if (!missing) missing = Clock::now();
+                    if (!last && Clock::now() - *missing >= NO_RECORD_WAIT) return;  // a late record had its chance
+                } else if (askAgain(status)) {
+                    if (!last) end = End::Unreachable;
+                } else {
+                    end = End::Refused;
+                    return;
+                }
             }
             if (Clock::now() + pause >= until) return;
-            core.pause(pause, options.cancel);
+            core->pause(pause, options.cancel);
+            checkStop();
             pause = std::min(pause * 2, LONGEST_POLL);
         }
     }
 };
 
-api::Command TradeLockerService::waitForResult(const api::Command& command, const WaitOptions& options) {
-    if (command.operation().empty() || command.client_request_id().empty()) throw std::invalid_argument("the command has no operation or no request id");
-    if (isFinal(command.state())) return command;
-    const std::string operation(command.operation()), id(command.client_request_id());
-    const auto sent = account_.core_->sentTrade(operation, id);
-    const std::string connectionId = options.connectionId ? *options.connectionId : sent ? sent->connection : account_.id();
-    const bool resting = sent && sent->resting;
-    if (resting && command.state() == api::SUBMITTED && !command.order_id().empty()) return command;
-    const Wait wait(account_, operation, id, connectionId, resting, options);
+TradeCommand TradeLockerService::waitOn(const std::string& connectionId, const api::Command& command, const WaitOptions& options) {
+    const TradeCommand known(command, connectionId);
+    const Wait wait(account_, known.operation(), known.client_request_id(), connectionId, known, options);
     if (wait.end == Wait::End::Refused) throw *wait.error;
-    return wait.last ? *wait.last : command;  // the last state, whatever it is
+    return wait.last ? *wait.last : known;  // the last state, whatever it is
 }
 
-api::Command TradeLockerService::waitForResult(const std::string& operation, const std::string& clientRequestId, const WaitOptions& options) {
+TradeCommand TradeLockerService::waitForResult(const TradeCommand& command, const WaitOptions& options) {
+    needCommand(command);
+    return waitOn(options.connectionId.value_or(command.connectionId()), command, options);
+}
+
+TradeCommand TradeLockerService::waitForResult(const api::Command& command, const WaitOptions& options) {
+    needCommand(command);
+    const auto sent = options.connectionId ? options.connectionId : account_.connectionOf(std::string(command.operation()), std::string(command.client_request_id()));
+    return waitOn(sent.value_or(account_.id()), command, options);
+}
+
+TradeCommand TradeLockerService::waitForResult(const std::string& operation, const std::string& clientRequestId, const WaitOptions& options) {
     if (operation.empty() || clientRequestId.empty()) throw std::invalid_argument("the operation and the request id are required");
-    const auto sent = account_.core_->sentTrade(operation, clientRequestId);
-    const std::string connectionId = options.connectionId ? *options.connectionId : sent ? sent->connection : account_.id();
-    const Wait wait(account_, operation, clientRequestId, connectionId, sent && sent->resting, options);
+    const auto sent = options.connectionId ? options.connectionId : account_.connectionOf(operation, clientRequestId);
+    const Wait wait(account_, operation, clientRequestId, sent.value_or(account_.id()), std::nullopt, options);
     if (wait.end == Wait::End::Refused || !wait.last) throw *wait.error;
     return *wait.last;
 }
 
-std::optional<api::Command> TradeLockerService::resolveOutcome(const TradeOutcomeUnknown& lost, const WaitOptions& options) {
-    const auto sent = account_.core_->sentTrade(lost.operation(), lost.clientRequestId());
-    const std::string connectionId = options.connectionId            ? *options.connectionId
-                                     : !lost.connectionId().empty() ? lost.connectionId()
-                                     : sent                         ? sent->connection
-                                                                    : account_.id();
-    const Wait wait(account_, lost.operation(), lost.clientRequestId(), connectionId, sent && sent->resting, options);
+std::optional<TradeCommand> TradeLockerService::resolveOutcome(const TradeOutcomeUnknown& lost, const WaitOptions& options) {
+    std::optional<std::string> connectionId = options.connectionId;
+    if (!connectionId && !lost.connectionId().empty()) connectionId = lost.connectionId();
+    if (!connectionId) connectionId = account_.connectionOf(lost.operation(), lost.clientRequestId());
+    const Wait wait(account_, lost.operation(), lost.clientRequestId(), connectionId.value_or(account_.id()), std::nullopt, options);
     switch (wait.end) {
         case Wait::End::Answered:
             return wait.last;
@@ -277,13 +297,20 @@ std::optional<api::Command> TradeLockerService::resolveOutcome(const TradeOutcom
     throw lost;
 }
 
-std::optional<api::Command> TradeLockerService::resolveOutcome(const api::Command& command, const WaitOptions& options) {
-    if (command.operation().empty() || command.client_request_id().empty()) throw std::invalid_argument("the command has no operation or no request id");
-    if (isFinal(command.state())) return command;
-    const std::string operation(command.operation()), id(command.client_request_id());
-    const auto connectionId = options.connectionId ? options.connectionId : account_.connectionOf(operation, id);
-    return resolveOutcome(TradeOutcomeUnknown(operation, id, StatusCode::UNKNOWN, "the state was " + std::string(api::CommandState_Name(command.state())), connectionId.value_or(account_.id())),
-                          options);
+std::optional<TradeCommand> TradeLockerService::resolveOutcome(const TradeCommand& command, const WaitOptions& options) {
+    needCommand(command);
+    const std::string connectionId = options.connectionId.value_or(command.connectionId());
+    if (isFinal(command.state())) return TradeCommand(command.message(), connectionId);
+    WaitOptions on = options;
+    on.connectionId = connectionId;
+    return resolveOutcome(TradeOutcomeUnknown(command.operation(), command.client_request_id(), StatusCode::UNKNOWN,
+                                              "the state was " + std::string(api::CommandState_Name(command.state())), connectionId), on);
+}
+
+std::optional<TradeCommand> TradeLockerService::resolveOutcome(const api::Command& command, const WaitOptions& options) {
+    needCommand(command);
+    const auto sent = options.connectionId ? options.connectionId : account_.connectionOf(std::string(command.operation()), std::string(command.client_request_id()));
+    return resolveOutcome(TradeCommand(command, sent.value_or(account_.id())), options);
 }
 
 }  // namespace tradelocker

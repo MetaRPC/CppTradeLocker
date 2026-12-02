@@ -453,7 +453,7 @@ TEST(resolve_outcome_can_be_cancelled_and_reports_other_errors) {
     sdk::WaitOptions cancelled;
     cancelled.cancel.cancel();
     const auto e = THROWN(ApiException, f.service().resolveOutcome(lost, cancelled));
-    EXPECT_EQ("CANCELLED", e.code());
+    EXPECT_EQ("TRADE_OUTCOME_UNKNOWN", e.code());
     EXPECT_EQ("request-1", e.clientRequestId());
     f.s.failAll = grpc::StatusCode::PERMISSION_DENIED;
     EXPECT_EQ(StatusCode::PERMISSION_DENIED, THROWN(ApiException, f.service().resolveOutcome(lost)).statusCode());
@@ -1132,9 +1132,9 @@ TEST(market_and_wait_asks_about_a_lost_answer_and_never_sends_twice) {
     THROWN(TradeOutcomeUnknown, f.sugar().buyMarketAndWait("EURUSD", 1000));
     EXPECT_EQ(2, f.s.count("OrderSend"));
     f.s.tradeFailure = 0;  // the order was accepted; then the result cannot be read
-    const auto accepted = f.sugar().buyMarketAndWait("EURUSD", 1000);
-    EXPECT_EQ(api::SUBMITTED, accepted.command.state());
-    EXPECT(accepted.note.find("API_KEY_INVALID") != std::string::npos);
+    const auto accepted = THROWN(sdk::MarketStopped, f.sugar().buyMarketAndWait("EURUSD", 1000));
+    EXPECT_EQ(api::SUBMITTED, accepted.result().command.state());
+    EXPECT(accepted.cause().find("API_KEY_INVALID") != std::string::npos);
     EXPECT_EQ(3, f.s.count("OrderSend"));
 }
 
@@ -1211,6 +1211,8 @@ TEST(a_connection_can_be_closed_by_its_id) {
     const auto ids = f.account().connectionIds();
     f.account().disconnect(ids[0]);
     EXPECT_EQ(ids[0], f.s.headersOf("Disconnect").id);
+    f.s.disconnectFailures["unknown-id"] = grpc::Status(grpc::StatusCode::NOT_FOUND, "TERMINAL_INSTANCE_NOT_FOUND: gone");
+    EXPECT_EQ("TERMINAL_INSTANCE_NOT_FOUND", THROWN(ApiException, f.account().disconnect("unknown-id")).code());
     EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());
     f.account().disconnect();
     EXPECT_EQ(ids[1], f.s.headersOf("Disconnect").id);
@@ -1221,23 +1223,17 @@ TEST(a_connection_can_be_closed_by_its_id) {
     EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());  // still open
 }
 
-TEST(disconnect_at_end_closes_its_connection_also_after_an_exception) {
+TEST(disconnect_at_end_closes_every_connection_also_after_an_exception) {
     Fake f;
-    std::string first;
     try {
-        f.account().connect("42", "grant-1");
-        first = f.account().id();
         sdk::DisconnectAtEnd guard(f.account());
-        f.account().connect("43");  // the guard belongs to the first connection
+        f.account().connect("42", "grant-1");
+        f.account().connect("43");
         throw std::runtime_error("mine");
     } catch (const std::runtime_error&) {
     }
-    EXPECT_EQ(1, f.s.count("Disconnect"));
-    EXPECT_EQ(first, f.s.headersOf("Disconnect").id);
-    f.s.failAll = grpc::StatusCode::UNAVAILABLE;
-    std::string told;
-    { sdk::DisconnectAtEnd guard(f.account(), [&](const std::exception& error) { told = error.what(); }); }
-    EXPECT(told.find("SERVICE_STARTING") != std::string::npos);
+    EXPECT_EQ(2, f.s.count("Disconnect"));
+    EXPECT(f.account().connectionIds().empty());
 }
 
 TEST(a_trial_key_is_known_and_its_id_comes_from_the_service) {
@@ -1403,6 +1399,593 @@ TEST(a_slow_handler_is_not_silence) {
     auto stream = account->onAccount(handlers);
     EXPECT(mini::until([&] { return events >= 3; }));
     EXPECT_EQ(0, told.load());
+}
+
+// ---------------------------------------------------------------- version 3: the same id for another account
+
+TEST(symbols_are_dropped_on_every_connect_and_disconnect) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    sdk::TradeLockerService s(*a);
+    sdk::TradeLockerSugar g(s);
+    a->connect("42", "grant-1");
+    g.buyMarket("EURUSD", 1);
+    EXPECT_EQ("7", f.s.last<api::PlaceOrderRequest>("OrderSend").symbol_id());
+    a->disconnect();
+    a->connect("2002");
+    EXPECT_EQ(std::string(MY_ID), a->id());
+    g.buyMarket("EURUSD", 1);
+    EXPECT_EQ("41", f.s.last<api::PlaceOrderRequest>("OrderSend").symbol_id());  // 7 is gold on this account
+    const int before = f.s.count("Symbols");
+    s.symbol("EURUSD");
+    EXPECT_EQ(before, f.s.count("Symbols"));
+    a->disconnect();
+    s.symbol("EURUSD");
+    EXPECT_EQ(before + 1, f.s.count("Symbols"));
+}
+
+TEST(an_order_started_before_the_id_was_used_for_another_account_is_not_sent) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    sdk::TradeLockerService s(*a);
+    sdk::TradeLockerSugar g(s);
+    a->connect("42", "grant-1");
+    f.s.symbolsDelayMs = 400;
+    auto order = std::async(std::launch::async, [&] { return THROWN(ApiException, g.buyMarket("EURUSD", 1)); });
+    EXPECT(mini::until([&] { return f.s.count("Symbols") == 1; }));
+    a->disconnect();
+    a->connect("2002");
+    const auto e = order.get();
+    EXPECT_EQ("CONNECTION_CHANGED", e.code());
+    EXPECT_EQ(std::size_t(32), e.clientRequestId().size());
+    EXPECT_EQ(0, f.s.count("OrderSend"));
+    f.s.symbolsDelayMs = 0;
+    g.buyMarket("EURUSD", 1);  // a new operation belongs to the new account
+    EXPECT_EQ("41", f.s.last<api::PlaceOrderRequest>("OrderSend").symbol_id());
+}
+
+TEST(close_all_stops_when_the_id_is_used_for_another_account) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    sdk::TradeLockerSugar g(*a);
+    a->connect("42", "grant-1");
+    f.s.onTrade = [&](const std::string&, int, api::Command*) {
+        a->disconnect();
+        a->connect("2002");
+        return grpc::Status::OK;
+    };
+    const auto results = g.closeAll();
+    EXPECT_EQ(1, f.s.count("PositionClose"));
+    EXPECT(results[0].command.has_value());
+    EXPECT_EQ("CONNECTION_CHANGED", results[1].error->code());
+    EXPECT_EQ("CONNECTION_CHANGED", results[2].error->code());
+}
+
+TEST(a_stream_ends_when_its_id_is_used_for_another_account) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    a->connect("42", "grant-1");
+    std::atomic<int> events{0};
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [&](const api::StreamEvent&) { ++events; };
+    auto quotes = a->onQuotes({"7"}, handlers);
+    auto account = a->onAccount(handlers);
+    EXPECT(mini::until([&] { return events >= 3; }));
+    a->disconnect();
+    a->connect("2002");
+    EXPECT_EQ("CONNECTION_CHANGED", THROWN(ApiException, quotes.wait()).code());   // it subscribes again and again
+    EXPECT_EQ("CONNECTION_CHANGED", THROWN(ApiException, account.wait()).code());  // it never had to
+}
+
+TEST(a_stream_goes_on_when_the_same_account_is_connected_again) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    a->connect("42", "grant-1");
+    std::atomic<int> events{0};
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [&](const api::StreamEvent&) { ++events; };
+    auto stream = a->onQuotes({"7"}, handlers);
+    EXPECT(mini::until([&] { return events >= 1; }));
+    a->disconnect();
+    a->connect("42");
+    const int before = events;
+    EXPECT(mini::until([&] { return events >= before + 2; }));
+}
+
+// ---------------------------------------------------------------- version 3: where a trade was sent
+
+TEST(a_command_knows_its_connection_and_an_ambiguous_request_id_is_never_guessed) {
+    Fake f;
+    f.account().connect("42", "grant-1");
+    const std::string first = f.account().id();
+    sdk::TradeOptions options;
+    options.clientRequestId = "signal-20261202";
+    const auto one = f.sugar().buyMarket("EURUSD", 1, options);
+    EXPECT_EQ(first, *f.account().connectionOf("OrderSend", "signal-20261202"));
+    f.account().connect("43");
+    const std::string second = f.account().id();
+    const auto two = f.sugar().buyMarket("EURUSD", 1, options);
+    EXPECT_EQ(first, one.connectionId());
+    EXPECT_EQ(second, two.connectionId());
+    EXPECT_EQ(first, f.service().waitForResult(one).connectionId());
+    EXPECT_EQ(first, f.s.headersOf("GetCommand").id);
+    f.service().resolveOutcome(one);
+    EXPECT_EQ(first, f.s.headersOf("GetCommand").id);
+    EXPECT_EQ(second, f.service().waitForResult(two).connectionId());
+    EXPECT_EQ(second, f.s.headersOf("GetCommand").id);
+    // Without the connection nobody can tell which of the two is meant.
+    const int asked = f.s.count("GetCommand");
+    const api::Command raw = one.message();
+    EXPECT_EQ("AMBIGUOUS_REQUEST_ID", THROWN(ApiException, f.service().waitForResult(raw)).code());
+    EXPECT_EQ("AMBIGUOUS_REQUEST_ID", THROWN(ApiException, f.service().resolveOutcome(raw)).code());
+    EXPECT_EQ("AMBIGUOUS_REQUEST_ID", THROWN(ApiException, f.service().waitForResult("OrderSend", "signal-20261202")).code());
+    EXPECT_EQ("AMBIGUOUS_REQUEST_ID", THROWN(ApiException, f.account().connectionOf("OrderSend", "signal-20261202")).code());
+    EXPECT_EQ(asked, f.s.count("GetCommand"));
+    sdk::WaitOptions on;
+    on.connectionId = first;
+    f.service().waitForResult(raw, on);
+    EXPECT_EQ(first, f.s.headersOf("GetCommand").id);
+}
+
+// ---------------------------------------------------------------- version 3: stopping wins
+
+TEST(stopping_a_wait_is_never_a_normal_return) {
+    Fake f;
+    f.s.commandState = api::SUBMITTED;
+    const auto command = f.sugar().buyMarket("EURUSD", 1);
+    sdk::WaitOptions options;
+    auto waiting = std::async(std::launch::async, [&] { return THROWN(sdk::WaitStopped, f.service().waitForResult(command, options)); });
+    EXPECT(mini::until([&] { return f.s.count("GetCommand") >= 1; }));
+    options.cancel.cancel();
+    const auto stopped = waiting.get();
+    EXPECT_EQ("OrderSend", stopped.operation());
+    EXPECT_EQ(command.client_request_id(), stopped.clientRequestId());
+    EXPECT_EQ(api::SUBMITTED, stopped.last()->state());
+    // also when the state is final already: a loop "trade, wait, trade" must not go on
+    f.s.tradeState = api::COMPLETED;
+    const auto final = f.sugar().buyMarket("EURUSD", 1);
+    EXPECT_EQ(api::COMPLETED, THROWN(sdk::WaitStopped, f.service().waitForResult(final, options)).last()->state());
+    THROWN(sdk::WaitStopped, f.service().resolveOutcome(TradeOutcomeUnknown("OrderSend", "request-1", StatusCode::UNAVAILABLE), options));
+}
+
+TEST(stopping_a_market_order_after_it_was_sent_keeps_everything) {
+    Fake f;
+    f.s.commandState = api::SUBMITTED;
+    for (const bool closing : {false, true}) {
+        sdk::TradeOptions options;
+        options.clientRequestId = closing ? "my-request-2" : "my-request-1";
+        f.s.reset();
+        auto buying = std::async(std::launch::async, [&] { return THROWN(sdk::MarketStopped, f.sugar().buyMarketAndWait("EURUSD", 1, options)); });
+        EXPECT(mini::until([&] { return f.s.count("GetCommand") >= 1; }));
+        if (closing) {
+            f.account().close();
+        } else {
+            options.cancel.cancel();
+        }
+        const auto stopped = buying.get();
+        EXPECT_EQ(options.clientRequestId, stopped.clientRequestId());
+        EXPECT_EQ(api::SUBMITTED, stopped.result().command.state());
+        EXPECT_EQ(1, f.s.count("OrderSend"));
+    }
+}
+
+TEST(stopping_a_market_order_while_it_is_sent_keeps_everything) {
+    Fake f;
+    f.s.tradeDelayMs = 5000;
+    sdk::TradeOptions options;
+    auto buying = std::async(std::launch::async, [&] { return THROWN(sdk::MarketStopped, f.sugar().buyMarketAndWait("EURUSD", 1, options)); });
+    EXPECT(mini::until([&] { return f.s.count("OrderSend") == 1; }));
+    options.cancel.cancel();
+    EXPECT_EQ(std::string(f.s.last<api::PlaceOrderRequest>("OrderSend").client_request_id()), buying.get().clientRequestId());
+}
+
+TEST(stopping_a_market_order_together_with_its_answer_keeps_everything) {
+    Fake f;
+    f.s.tradeState = api::COMPLETED;
+    sdk::TradeOptions late;
+    f.s.onTrade = [&](const std::string&, int, api::Command*) {
+        late.cancel.cancel();  // the stop arrives together with the answer
+        return grpc::Status::OK;
+    };
+    try {
+        f.sugar().buyMarketAndWait("EURUSD", 1, late);
+        EXPECT(false);
+    } catch (const TradeOutcomeUnknown& e) {
+        EXPECT(!e.clientRequestId().empty());
+    }
+    EXPECT_EQ(1, f.s.count("OrderSend"));
+    EXPECT_EQ("CANCELLED", THROWN(ApiException, f.sugar().buyMarketAndWait("EURUSD", 1, late)).code());  // and the next one is not sent at all
+    EXPECT_EQ(1, f.s.count("OrderSend"));
+}
+
+TEST(an_internal_error_after_the_order_was_sent_keeps_the_request_id) {
+    Fake f;
+    f.s.tradeState = api::COMPLETED;
+    f.s.onTrade = [&](const std::string&, int, api::Command* reply) {
+        reply->clear_position_id();
+        std::lock_guard<std::mutex> lock(f.s.mutex);
+        f.s.positions.push_back(position("p77", "7", "not a number"));  // the provider sends something unreadable
+        return grpc::Status::OK;
+    };
+    const auto bought = f.sugar().buyMarketAndWait("EURUSD", 1);
+    EXPECT_EQ("p77", bought.position->id());
+    EXPECT(!bought.filled && !bought.note.empty());
+    EXPECT_EQ(std::size_t(32), bought.command.client_request_id().size());
+}
+
+TEST(stopping_close_all_keeps_every_result_and_sends_nothing_more) {
+    Fake f;
+    sdk::CancellationToken cancel;
+    f.s.onTrade = [&](const std::string&, int nth, api::Command*) {
+        if (nth == 2) cancel.cancel();
+        return grpc::Status::OK;
+    };
+    const auto stopped = THROWN(sdk::CloseAllStopped, f.sugar().closeAll(std::nullopt, cancel));
+    EXPECT_EQ(std::size_t(3), stopped.results().size());
+    EXPECT(stopped.results()[0].command && stopped.results()[1].attempted && !stopped.results()[2].attempted);
+    EXPECT_EQ(stopped.results()[1].clientRequestId, stopped.clientRequestId());
+    EXPECT_EQ(2, f.s.count("PositionClose"));
+    EXPECT_EQ("CANCELLED", THROWN(ApiException, f.sugar().closeAll(std::nullopt, cancel)).code());  // nothing was sent
+    // a stop that arrives with the very last answer
+    f.s.reset();
+    sdk::CancellationToken late;
+    f.s.onTrade = [&](const std::string&, int nth, api::Command*) {
+        if (nth == 3) late.cancel();
+        return grpc::Status::OK;
+    };
+    EXPECT_EQ(std::size_t(3), THROWN(sdk::CloseAllStopped, f.sugar().closeAll(std::nullopt, late)).results().size());
+    // closing the account object
+    f.s.reset();
+    f.s.onTrade = [&](const std::string&, int nth, api::Command*) {
+        if (nth == 1) f.account().close();
+        return grpc::Status::OK;
+    };
+    EXPECT(THROWN(sdk::CloseAllStopped, f.sugar().closeAll()).results()[0].attempted);
+    EXPECT_EQ(1, f.s.count("PositionClose"));
+}
+
+// ---------------------------------------------------------------- version 3: accounts that add orders to one position
+
+TEST(market_and_wait_tells_a_new_position_from_an_older_one) {
+    Fake f;
+    const auto buy = [&](const std::vector<api::Position>& before, const std::vector<api::Position>& after, bool sell = false) {
+        f.s.positions = before;
+        f.s.tradeState = api::COMPLETED;
+        f.s.onTrade = [&f, after](const std::string&, int, api::Command* reply) {
+            reply->clear_position_id();
+            std::lock_guard<std::mutex> lock(f.s.mutex);
+            f.s.positions = after;
+            return grpc::Status::OK;
+        };
+        return sell ? f.sugar().sellMarketAndWait("EURUSD", 1000) : f.sugar().buyMarketAndWait("EURUSD", 1000);
+    };
+    auto r = buy({}, {position("n1", "7", "999.5")});
+    EXPECT(!r.existedBefore && r.filled == Decimal("999.5") && r.note.empty());
+    r = buy({position("n1", "7", "5000.25")}, {position("n1", "7", "6000.25")});
+    EXPECT(r.existedBefore && r.filled == Decimal(1000) && !r.note.empty());
+    r = buy({position("n1", "7", "1000")}, {position("n1", "7", "2000", "sell")}, true);  // 3000 were sold, but the sizes alone say something else
+    EXPECT(r.existedBefore && !r.filled);
+    r = buy({position("n1", "7", "5000")}, {position("n1", "7", "2000")}, true);  // the order went against an older position
+    EXPECT_EQ("n1", r.position->id());
+    EXPECT(r.existedBefore && !r.filled && !r.note.empty());
+    f.s.positions.clear();
+    f.s.onTrade = [&f](const std::string&, int, api::Command* reply) {  // the service names a position on the other side: do not count it as bought
+        reply->set_position_id("n9");
+        std::lock_guard<std::mutex> lock(f.s.mutex);
+        f.s.positions = {position("n9", "7", "500", "sell")};
+        return grpc::Status::OK;
+    };
+    r = f.sugar().buyMarketAndWait("EURUSD", 1000);
+    EXPECT(r.position && !r.existedBefore && !r.filled && !r.note.empty());
+    r = buy({position("n1", "7", "5000")}, {}, true);  // and closed it
+    EXPECT(!r.position && !r.note.empty());
+}
+
+// ---------------------------------------------------------------- version 3: billing
+
+TEST(a_connect_with_an_unclear_result_stays_in_the_list) {
+    Fake f;
+    f.s.failConnects = 1;
+    f.s.connectCode = grpc::StatusCode::UNAVAILABLE;
+    const auto e = THROWN(ApiException, f.account().connect("42", "grant-1"));
+    EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());
+    EXPECT_EQ(f.account().connectionIds()[0], e.connectionId());
+    // a refusal of the second try says nothing about the first
+    f.s.failConnects = 1;
+    f.s.connectCode = grpc::StatusCode::RESOURCE_EXHAUSTED;
+    f.s.connectDetail = "AUTHORITY_BUSY: later";
+    EXPECT_EQ(e.connectionId(), THROWN(ApiException, f.account().connect("42", "grant-1")).connectionId());
+    EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());
+    f.account().connect("42", "grant-1");  // and the same id is used again
+    EXPECT_EQ(e.connectionId(), f.account().id());
+    EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());
+    // a refused connect that created nothing leaves nothing
+    f.s.failConnects = 1;
+    THROWN(ApiException, f.account().connect("43"));
+    EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());
+    f.s.failConnects = 1;
+    f.s.connectCode = grpc::StatusCode::DEADLINE_EXCEEDED;
+    THROWN(ApiException, f.account().connect("44"));
+    EXPECT_EQ(std::size_t(2), f.account().connectionIds().size());
+    EXPECT(f.account().disconnectAll().empty());
+    EXPECT(f.account().connectionIds().empty());
+    f.account().connect("44");  // it was disconnected, so its id is not used again
+    EXPECT(f.s.idsOf("Connect").back() != f.s.idsOf("Connect")[f.s.idsOf("Connect").size() - 2]);
+}
+
+TEST(a_refused_connect_with_a_fixed_id_keeps_the_open_connection) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    a->connect("42", "grant-1");
+    f.s.failConnects = 1;
+    f.s.connectCode = grpc::StatusCode::FAILED_PRECONDITION;
+    f.s.connectDetail = "CONNECTION_ID_IN_USE: other account";
+    EXPECT_EQ(std::string(MY_ID), THROWN(ApiException, a->connect("2002")).connectionId());
+    EXPECT_EQ(std::size_t(1), a->connectionIds().size());
+    sdk::TradeLockerSugar g(*a);
+    g.buyMarket("EURUSD", 1);  // the first account still works, with its own symbols
+    EXPECT_EQ("7", f.s.last<api::PlaceOrderRequest>("OrderSend").symbol_id());
+    EXPECT(a->disconnectAll().empty());
+    EXPECT_EQ(std::string(MY_ID), f.s.headersOf("Disconnect").id);
+}
+
+TEST(a_refused_connect_with_a_fixed_id_does_not_disturb_what_is_running) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    sdk::TradeLockerSugar g(*a);
+    a->connect("42", "grant-1");
+    std::atomic<int> quotes{0}, figures{0};
+    sdk::StreamHandlers onQuote, onFigures;
+    onQuote.onEvent = [&](const api::StreamEvent&) { ++quotes; };
+    onFigures.onEvent = [&](const api::StreamEvent&) { ++figures; };
+    auto first = a->onQuotes({"7"}, onQuote);       // it subscribes again and again
+    auto second = a->onAccount(onFigures);          // it never has to
+    EXPECT(mini::until([&] { return quotes >= 1 && figures >= 1; }));
+    f.s.failConnects = 1;
+    f.s.connectCode = grpc::StatusCode::FAILED_PRECONDITION;
+    f.s.connectDetail = "CONNECTION_ID_IN_USE: other account";
+    f.s.connectDelayMs = 1500;
+    auto connecting = std::async(std::launch::async, [&] { return THROWN(ApiException, a->connect("2002")).code(); });
+    EXPECT(mini::until([&] { return f.s.count("Connect") == 2; }));
+    EXPECT_EQ("CONNECTION_CHANGED", THROWN(ApiException, g.buyMarket("EURUSD", 1)).code());  // nobody knows yet which account this id will stand for
+    EXPECT_EQ(0, f.s.count("OrderSend"));
+    EXPECT_EQ("CONNECTION_ID_IN_USE", connecting.get());
+    const int quotesBefore = quotes, figuresBefore = figures;
+    EXPECT(mini::until([&] { return quotes >= quotesBefore + 2 && figures >= figuresBefore + 2; }));
+    g.buyMarket("EURUSD", 1);
+    EXPECT_EQ("7", f.s.last<api::PlaceOrderRequest>("OrderSend").symbol_id());
+}
+
+TEST(disconnect_has_a_short_limit_of_its_own) {
+    Fake f;
+    f.account().connect("42", "grant-1");
+    f.s.disconnectDelayMs = 20000;
+    const auto before = std::chrono::steady_clock::now();
+    EXPECT_EQ("DEADLINE_EXCEEDED", THROWN(ApiException, f.account().disconnect()).code());
+    EXPECT(std::chrono::steady_clock::now() - before < std::chrono::seconds(14));  // the limit of ordinary calls is 30
+    EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());
+}
+
+TEST(disconnect_all_tries_every_id) {
+    Fake f;
+    f.account().connect("42", "grant-1");
+    f.account().connect("43");
+    f.account().connect("44");
+    const auto ids = f.account().connectionIds();
+    f.s.disconnectFailures[ids[0]] = grpc::Status(grpc::StatusCode::NOT_FOUND, "TERMINAL_INSTANCE_NOT_FOUND: gone");
+    f.s.disconnectFailures[ids[1]] = grpc::Status(grpc::StatusCode::UNAVAILABLE, "");
+    const auto failed = f.account().disconnectAll();
+    EXPECT_EQ(std::size_t(1), failed.size());
+    EXPECT_EQ(ids[1], failed[0]);
+    EXPECT_EQ(3, f.s.count("Disconnect"));
+    EXPECT_EQ(std::size_t(1), f.account().connectionIds().size());
+    f.account().close();  // also works after close()
+    f.s.disconnectFailures.clear();
+    EXPECT(f.account().disconnectAll().empty());
+    EXPECT_EQ(4, f.s.count("Disconnect"));
+}
+
+TEST(the_guard_also_closes_a_connection_whose_answer_was_lost) {
+    Fake f;
+    std::vector<std::string> told;
+    try {
+        sdk::DisconnectAtEnd guard(f.account(), [&](const std::vector<std::string>& ids) { told = ids; });
+        f.s.failConnects = 1;
+        f.s.connectCode = grpc::StatusCode::UNAVAILABLE;
+        f.account().connect("42", "grant-1");
+        EXPECT(false);
+    } catch (const ApiException&) {
+    }
+    EXPECT_EQ(1, f.s.count("Disconnect"));
+    EXPECT_EQ(f.s.idsOf("Connect")[0], f.s.headersOf("Disconnect").id);
+    EXPECT(told.empty());
+    {
+        sdk::DisconnectAtEnd guard(f.account(), [&](const std::vector<std::string>& ids) { told = ids; });
+        f.account().connect("42", "grant-1");
+        f.s.failAll = grpc::StatusCode::UNAVAILABLE;
+    }
+    EXPECT_EQ(std::size_t(1), told.size());
+}
+
+// ---------------------------------------------------------------- version 3: secrets, limits, threads
+
+TEST(no_error_text_shows_the_key_or_the_connection_id) {
+    Fake f;
+    f.account().connect("42", "grant-1");
+    const std::string id = f.account().id();
+    f.s.tradeFailure = grpc::StatusCode::UNAVAILABLE;
+    std::vector<std::string> texts;
+    const auto lost = THROWN(TradeOutcomeUnknown, f.sugar().buyMarket("EURUSD", 1));
+    texts.push_back(lost.what());
+    texts.push_back(lost.message() + lost.cause() + lost.code());
+    f.s.tradeFailure = grpc::StatusCode::FAILED_PRECONDITION;
+    f.s.tradeDetail = "MARKET_CLOSED: later";
+    texts.push_back(THROWN(ApiException, f.sugar().buyMarket("EURUSD", 1)).what());
+    sdk::CancellationToken cancel;
+    f.s.tradeFailure = 0;
+    f.s.onTrade = [&](const std::string&, int, api::Command*) {
+        cancel.cancel();
+        return grpc::Status::OK;
+    };
+    texts.push_back(THROWN(sdk::CloseAllStopped, f.sugar().closeAll(std::nullopt, cancel)).what());
+    f.s.failConnects = 1;
+    f.s.connectCode = grpc::StatusCode::UNAVAILABLE;
+    texts.push_back(THROWN(ApiException, f.account().connect("42")).what());
+    for (const auto& text : texts) EXPECT(text.find(id) == std::string::npos && text.find("key-1") == std::string::npos);
+    // Copies of an exception keep every field.
+    const TradeOutcomeUnknown copy = lost;
+    EXPECT_EQ(lost.clientRequestId(), copy.clientRequestId());
+    EXPECT_EQ(id, copy.connectionId());
+    EXPECT_EQ("OrderSend", copy.operation());
+    std::exception_ptr kept;
+    try {
+        throw sdk::MarketStopped(lost, sdk::MarketResult());
+    } catch (...) {
+        kept = std::current_exception();
+    }
+    EXPECT_EQ(id, THROWN(TradeOutcomeUnknown, std::rethrow_exception(kept)).connectionId());  // it stays a TradeOutcomeUnknown
+}
+
+TEST(times_must_be_positive_and_not_too_large) {
+    Fake f;
+    const auto command = f.sugar().buyMarket("EURUSD", 1);
+    for (const milliseconds bad : {milliseconds(0), milliseconds(-1), milliseconds::max(), milliseconds::min(), milliseconds(std::chrono::hours(25))}) {
+        sdk::Options options;
+        options.callTimeout = bad;
+        THROWN(std::invalid_argument, sdk::TradeLockerAccount(options));
+        sdk::Options silence;
+        silence.streamSilence = bad;
+        THROWN(std::invalid_argument, sdk::TradeLockerAccount(silence));
+        THROWN(std::invalid_argument, f.account().setCallTimeout(bad));
+        sdk::CallOptions call;
+        call.timeout = bad;
+        THROWN(std::invalid_argument, f.account().accountSummary(call));
+        f.s.reset();
+        THROWN(std::invalid_argument, trade(f.account(), "OrderSend", call));
+        EXPECT_EQ(0, f.s.count("OrderSend"));
+        sdk::WaitOptions wait;
+        wait.timeout = bad;
+        THROWN(std::invalid_argument, f.service().waitForResult(command, wait));
+    }
+    sdk::CancellationToken cancel;
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(milliseconds(50));
+        cancel.cancel();
+    });
+    EXPECT(cancel.waitFor(milliseconds::max()));  // no overflow: it really waits
+    stopper.join();
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [](const api::StreamEvent&) {};
+    auto stream = f.account().onTrade(handlers);
+    EXPECT_EQ("INSUFFICIENT_FUNDS", THROWN(ApiException, stream.waitFor(milliseconds::max())).code());
+}
+
+TEST(a_slow_handler_gets_the_newest_list) {
+    Fake f;
+    std::atomic<int> events{0};
+    std::mutex mutex;
+    std::vector<long long> behind;
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [&](const api::StreamEvent& e) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            behind.push_back(f.s.lastSequence - static_cast<long long>(e.sequence()));
+        }
+        ++events;
+        std::this_thread::sleep_for(milliseconds(400));
+    };
+    auto stream = f.account().onAccount(handlers);
+    EXPECT(mini::until([&] { return events >= 4; }));
+    stream.cancel();
+    stream.wait();
+    for (std::size_t i = 1; i < behind.size(); ++i) EXPECT(behind[i] <= 10);  // about 40 events came during each pause
+    EXPECT(f.s.lastSequence > 60);
+}
+
+TEST(a_slow_handler_gets_the_newest_price_of_every_symbol) {
+    Fake f;
+    f.s.quoteBurst = 60;
+    std::mutex mutex;
+    std::vector<std::string> seen;
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [&](const api::StreamEvent& e) {
+        std::lock_guard<std::mutex> lock(mutex);
+        seen.push_back(std::string(e.quote().symbol_id()) + " " + std::string(e.quote().bid().value()));
+        if (seen.size() == 1) std::this_thread::sleep_for(milliseconds(1500));  // all the others come meanwhile
+    };
+    auto stream = f.account().onQuotes({"7", "8"}, handlers);
+    EXPECT(mini::until([&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return seen.size() >= 3;
+    }));
+    std::this_thread::sleep_for(milliseconds(100));
+    std::lock_guard<std::mutex> lock(mutex);
+    EXPECT_EQ(std::size_t(3), seen.size());  // the first event, then the newest of each symbol
+    EXPECT_EQ("7 60", seen[1]);
+    EXPECT_EQ("8 60", seen[2]);
+}
+
+TEST(a_stream_object_that_was_moved_away_is_harmless) {
+    Fake f;
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [](const api::StreamEvent&) {};
+    auto first = f.account().onAccount(handlers);
+    auto second = std::move(first);
+    first.cancel();
+    first.wait();
+    EXPECT_EQ(0, first.reconnects());
+    EXPECT(!second.waitFor(milliseconds(50)));
+}
+
+TEST(a_stream_can_be_stopped_from_many_threads_at_any_moment) {
+    Fake f;
+    for (int round = 0; round < 100; ++round) {
+        std::atomic<int> events{0};
+        sdk::StreamHandlers handlers;
+        handlers.onEvent = [&](const api::StreamEvent&) { ++events; };
+        auto stream = f.account().onAccount(handlers);
+        std::vector<std::thread> stoppers;
+        for (int i = 0; i < 3; ++i) {
+            stoppers.emplace_back([&stream, round, i] {
+                std::this_thread::sleep_for(std::chrono::microseconds(round * 60 * i));
+                stream.cancel();
+            });
+        }
+        stream.wait();  // a cancelled stream just ends
+        for (auto& one : stoppers) one.join();
+    }
+}
+
+TEST(the_account_may_be_destroyed_while_another_thread_waits_in_it) {
+    Fake f;
+    f.s.symbolsDelayMs = 3000;
+    f.s.tradeDelayMs = 3000;
+    auto account = f.client();
+    sdk::TradeLockerAccount* const raw = account.get();
+    auto reading = std::async(std::launch::async, [&] { return THROWN(ApiException, raw->symbols()).statusCode(); });
+    auto trading = std::async(std::launch::async, [&] { return THROWN(TradeOutcomeUnknown, trade(*raw, "OrderSend")).clientRequestId(); });
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [](const api::StreamEvent&) {};
+    auto stream = raw->onAccount(handlers);
+    EXPECT(mini::until([&] { return f.s.count("Symbols") == 1 && f.s.count("OrderSend") == 1; }));
+    account.reset();
+    EXPECT_EQ(StatusCode::CANCELLED, reading.get());
+    EXPECT_EQ(std::string(f.s.last<api::PlaceOrderRequest>("OrderSend").client_request_id()), trading.get());
+    stream.wait();
+}
+
+TEST(decimal_differences_are_exact) {
+    const auto difference = [](const char* a, const char* b) {
+        const auto d = Decimal::difference(a, b);
+        return d ? d->str() : std::string("nothing");
+    };
+    EXPECT_EQ("1000", difference("6000.25", "5000.25"));
+    EXPECT_EQ("0.00000001", difference("1.00000001", "1"));
+    EXPECT_EQ("0.9", difference("1", "0.1"));
+    EXPECT_EQ("99999999999999999999.99", difference("100000000000000000000", "0.01"));
+    EXPECT_EQ("0", difference("5", "5.00"));
+    EXPECT_EQ("nothing", difference("1", "2"));
+    EXPECT_EQ("nothing", difference("-1", "-2"));
 }
 
 // ---------------------------------------------------------------- values

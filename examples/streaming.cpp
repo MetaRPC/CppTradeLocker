@@ -7,7 +7,7 @@ namespace sdk = metarpc::tradelocker;
 
 int streamingSeconds = 30;
 
-void streaming(sdk::TradeLockerAccount& account) {
+void streaming(sdk::TradeLockerAccount& account, const sdk::CancellationToken& stop) {
     sdk::TradeLockerService service(account);
     const std::string symbolId(service.symbol("EURUSD").id());
 
@@ -18,7 +18,8 @@ void streaming(sdk::TradeLockerAccount& account) {
     handlers.onReconnect = [](const sdk::StreamReconnect& again) { std::cout << again.stream << " subscribes again after " << again.reason.code() << std::endl; };
 
     sdk::Stream stream = account.onQuotes({symbolId}, handlers);
-    stream.waitFor(std::chrono::seconds(streamingSeconds));  // throws when the stream ended with an error
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(streamingSeconds);
+    while (!stop.cancelled() && std::chrono::steady_clock::now() < until) stream.waitFor(std::chrono::milliseconds(50));  // throws when the stream ended with an error
     stream.cancel();
     stream.wait();
     std::cout << "stream ended" << std::endl;

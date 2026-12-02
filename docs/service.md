@@ -28,9 +28,10 @@ auto positions = service.positions("EURUSD");
 ## One operation, one connection
 
 Every operation remembers the connection it started on and uses it for every step. When another thread connects another account meanwhile, the operation does not move.
+The same id can be used for another account after a disconnect. What was started before then ends with `CONNECTION_CHANGED`, and nothing more is sent.
 
 ## Symbols
 
-Symbol ids belong to one account, so the list is kept per connection. A symbol that is not in the list is looked up once more.
+Symbol ids belong to one account, so the list is kept per connection, until the next `connect` or `disconnect` of it. A symbol that is not in the list is looked up once more.
 A name must be exact, or differ only in upper and lower case (A to Z). When several names fit, you get `SYMBOL_AMBIGUOUS` and nothing is sent. A name wins over an id.
 

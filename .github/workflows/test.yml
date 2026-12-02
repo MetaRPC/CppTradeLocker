@@ -57,7 +57,30 @@ jobs:
         python-version: '3.11'
 
     - name: Install MkDocs
-      run: pip install mkdocs==1.6.1 mkdocs-material==9.7.7 pymdown-extensions==10.16.1
+      run: pip install mkdocs==1.6.1 mkdocs-material==9.7.7 pymdown-extensions==13.1.2
 
     - name: Validate Docs Build
       run: mkdocs build --strict
+
+  sanitizer:
+    # Address and undefined-behaviour checks over the unit tests.
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install protobuf and gRPC
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libprotobuf-dev protobuf-compiler libgrpc++-dev protobuf-compiler-grpc pkg-config cmake ninja-build libcurl4-openssl-dev
+
+    - name: Build with checks
+      run: |
+        cmake -G Ninja -B build-asan -S . -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+        cmake --build build-asan --parallel
+
+    - name: Run Tests
+      env:
+        ASAN_OPTIONS: detect_leaks=0
+      run: ctest --test-dir build-asan --output-on-failure

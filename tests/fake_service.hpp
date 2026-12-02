@@ -70,6 +70,12 @@ struct State {
     /// May change the answer to a trade. `nth` counts the calls of that operation from 1.
     std::function<grpc::Status(const std::string& operation, int nth, api::Command* reply)> onTrade;
     std::atomic<int> symbolsDelayMs{0}, emptySymbols{0}, failCommands{0}, failCommandsCode{0}, quietAfter{0}, streamCode{grpc::StatusCode::UNAVAILABLE};
+    /// May change the answer to OpenedOrders. `nth` counts from 1.
+    std::function<void(int nth, api::Snapshot* reply)> onOpenedOrders;
+    std::atomic<int> connectDelayMs{0}, disconnectDelayMs{0}, failConnects{0}, connectCode{0}, quoteBurst{0};
+    std::atomic<long long> lastSequence{0};
+    std::string connectDetail;
+    std::map<std::string, grpc::Status> disconnectFailures;      // by connection id
     std::string failCommandsDetail, streamDetail = "SERVICE_STARTING: wait";
     std::atomic<int> failReads{0}, failStreams{0}, commandMissing{0}, streamsEnded{0};
     std::atomic<int> failAll{0}, tradeFailure{0};  // gRPC status codes, 0: none
@@ -167,7 +173,12 @@ public:
         data->set_id(sent.apikey == "TRIAL" || sent.id == "(none)" ? CONNECTION_ID : sent.id);  // a trial key cannot choose
         {
             std::lock_guard<std::mutex> lock(s.mutex);
-            s.accountOf[std::string(data->id())] = std::string(request->account_id());
+            if (s.failConnects == 0) s.accountOf[std::string(data->id())] = std::string(request->account_id());
+        }
+        for (int waited = 0; waited < s.connectDelayMs && !s.stopping; waited += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (s.failConnects > 0) {
+            --s.failConnects;
+            return failure(s.connectCode, s.connectDetail);
         }
         data->set_account_id(request->account_id());
         data->set_environment("demo");
@@ -187,6 +198,10 @@ public:
     }
     grpc::Status Disconnect(grpc::ServerContext* context, const api::Empty* request, api::Empty*) override {
         FAKE_SAW("Disconnect");
+        for (int waited = 0; waited < s.disconnectDelayMs && !s.stopping && !context->IsCancelled(); waited += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::lock_guard<std::mutex> lock(s.mutex);
+        const auto refused = s.disconnectFailures.find(s.headers["Disconnect"].id);
+        if (refused != s.disconnectFailures.end()) return refused->second;
         return grpc::Status::OK;
     }
 
@@ -207,6 +222,7 @@ public:
         FAKE_SAW("OpenedOrders");
         std::lock_guard<std::mutex> lock(s.mutex);
         for (const auto& p : s.positions) *reply->add_positions() = p;
+        if (s.onOpenedOrders) s.onOpenedOrders(s.calls["OpenedOrders"], reply);
         return grpc::Status::OK;
     }
     grpc::Status History(grpc::ServerContext* context, const api::HistoryRequest* request, api::HistoryReply* reply) override {
@@ -347,6 +363,18 @@ public:
         event.set_kind("quote");
         event.mutable_quote()->set_symbol_id(request->symbol_ids(0));
         event.mutable_quote()->mutable_bid()->set_value("1.10001");
+        if (s.quoteBurst > 0) {  // many prices of every symbol, then silence
+            for (int i = 1; i <= s.quoteBurst; ++i) {
+                for (const auto& symbolId : request->symbol_ids()) {
+                    event.mutable_quote()->set_symbol_id(symbolId);
+                    event.mutable_quote()->mutable_bid()->set_value(std::to_string(i));
+                    writer->Write(event);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            while (!context->IsCancelled() && !s.stopping) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return grpc::Status::OK;
+        }
         writer->Write(event);
         if (s.failStreams > 0) {
             --s.failStreams;
@@ -369,6 +397,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 continue;
             }
+            s.lastSequence = sequence;
             if (!writer->Write(event)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -466,7 +495,7 @@ inline const sdk::StatusCode LOST[] = {sdk::StatusCode::UNAVAILABLE, sdk::Status
                                        sdk::StatusCode::CANCELLED};
 
 /// Sends one trading call by its name.
-inline api::Command trade(sdk::TradeLockerAccount& account, const std::string& name, const sdk::CancellationToken& cancel = {}) {
+inline sdk::TradeCommand trade(sdk::TradeLockerAccount& account, const std::string& name, const sdk::CallOptions& cancel = {}) {
     if (name == "OrderSend") {
         api::PlaceOrderRequest request;
         request.set_symbol_id("7");

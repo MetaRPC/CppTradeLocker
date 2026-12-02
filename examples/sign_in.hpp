@@ -1,5 +1,5 @@
 #pragma once
-// Shared by the examples: signs in, lets you choose a DEMO account, connects it, runs one example, and always disconnects at the end.
+// Shared by the examples: signs in, lets you choose a DEMO account, connects it, runs one example, and always disconnects at the end, also on Ctrl+C.
 // An open connection costs money until it is disconnected.
 //
 // Settings come from environment variables:
@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "stop_on_signal.hpp"
 namespace examples {
 
 namespace sdk = metarpc::tradelocker;
@@ -53,20 +54,30 @@ inline sdk::api::ProviderAccount choose(const std::vector<sdk::api::ProviderAcco
     throw std::runtime_error("That is not one of the accounts above.");
 }
 
-/// The main() of every example.
-inline int runSignedIn(void (*example)(sdk::TradeLockerAccount&)) {
+/// Says which connections could not be closed.
+inline void warnAboutConnections(const std::vector<std::string>& ids) {
+    for (const std::string& id : ids) std::cerr << "WARNING: connection " << id << " could not be closed. It may still be open and billed. Call disconnect with this id.\n";
+}
+
+/// The main() of every example. `stop` is cancelled on Ctrl+C.
+inline int runSignedIn(void (*example)(sdk::TradeLockerAccount&, const sdk::CancellationToken& stop)) {
     try {
         sdk::Options options;
         options.grpcServer = setting("TRADELOCKER_GRPC_SERVER");
         sdk::TradeLockerAccount account(options);
         signIn(account);
-        account.connect(std::string(choose(account.accounts()).account_id()));
-        // Runs at the end of this block, also after an error.
-        const sdk::DisconnectAtEnd disconnect(account, [&account](const std::exception& error) {
-            std::cerr << "Could not disconnect: " << error.what() << "\nThe connection " << account.id() << " may still be open and billed. Call disconnect with this id.\n";
-        });
-        example(account);
-        return 0;
+        const std::string chosen(choose(account.accounts()).account_id());
+
+        const StopOnSignal stop;  // from here on Ctrl+C does not end the program at once
+        // Runs at the end of this block, also after an error or Ctrl+C. Made before connect(), so a connect() without an answer is covered too.
+        const sdk::DisconnectAtEnd disconnect(account, warnAboutConnections);
+        account.connect(chosen);
+        stop.throwIfStopped();
+        example(account, stop.token());
+        return stop.stopped() ? 130 : 0;
+    } catch (const Stopped& stopped) {
+        std::cerr << stopped.what() << "\n";
+        return 130;
     } catch (const sdk::ApiException& error) {
         std::cerr << error.code() << ": " << error.message() << "\n";
         if (!error.clientRequestId().empty()) std::cerr << "request id " << error.clientRequestId() << "\n";
