@@ -334,6 +334,17 @@ TEST(a_lost_answer_is_also_an_api_exception_with_its_cause) {
     EXPECT_EQ("SOMETHING_BROKE: details", THROWN(TradeOutcomeUnknown, trade(f.account(), "OrderSend")).cause());
 }
 
+// What gRPC itself says when the headers of an answer are too big. Only newer versions also name the stream.
+TEST(an_answer_with_too_many_headers_is_an_unknown_outcome) {
+    for (const char* text : {"received initial metadata size exceeds limit", "received trailing metadata size exceeds hard limit (20000 vs. 16384)", "Header list too large"}) {
+        Fake f;
+        f.s.tradeFailure = grpc::StatusCode::RESOURCE_EXHAUSTED;
+        f.s.tradeDetail = text;
+        EXPECT_EQ(std::string(text), THROWN(TradeOutcomeUnknown, trade(f.account(), "OrderSend")).cause());
+        EXPECT_EQ(1, f.s.count("OrderSend"));
+    }
+}
+
 TEST(a_trade_that_timed_out_is_never_sent_again) {
     Fake f;
     f.s.tradeDelayMs = 1500;
@@ -456,7 +467,7 @@ TEST(resolve_outcome_can_be_cancelled_and_reports_other_errors) {
     EXPECT_EQ("TRADE_OUTCOME_UNKNOWN", e.code());
     EXPECT_EQ("request-1", e.clientRequestId());
     f.s.failAll = grpc::StatusCode::PERMISSION_DENIED;
-    EXPECT_EQ(StatusCode::PERMISSION_DENIED, THROWN(ApiException, f.service().resolveOutcome(lost)).statusCode());
+    EXPECT_EQ(StatusCode::PERMISSION_DENIED, THROWN(TradeOutcomeUnknown, f.service().resolveOutcome(lost)).statusCode());
 }
 
 TEST(a_refused_trade_is_an_ordinary_error) {
@@ -515,7 +526,7 @@ TEST(bad_orders_are_refused_before_anything_is_sent) {
         sdk::TradeOptions options;
         options.clientRequestId = id;
         THROWN(std::invalid_argument, s.order("EURUSD", "buy", "market", 1, std::nullopt, std::nullopt, std::nullopt, options));
-        THROWN(std::invalid_argument, f.sugar().close("p1", std::nullopt, options));
+        THROWN(std::invalid_argument, f.sugar().close("p1", options));
     }
     EXPECT_EQ("SYMBOL_NOT_FOUND", THROWN(ApiException, s.order("NOPE", "buy", "market", 1)).code());
     THROWN(std::invalid_argument, s.order("", "buy", "market", 1));
@@ -812,6 +823,7 @@ TEST(destroying_a_stream_ends_it_on_the_server) {
         EXPECT(mini::until([&] { return events >= 1; }));
         first = f.account().onAccount(handlers);  // replacing a stream ends the old one
         EXPECT(mini::until([&] { return f.s.streamsEnded == 1; }));
+        EXPECT(mini::until([&] { return f.s.count("OnAccount") == 2; }));  // a stream that never reached the service cannot end there
     }
     EXPECT(mini::until([&] { return f.s.streamsEnded == 2; }));
 }
@@ -1002,8 +1014,9 @@ TEST(wait_for_result_goes_on_through_a_busy_or_absent_service) {
     f.s.failCommands = 1;
     f.s.failCommandsCode = grpc::StatusCode::PERMISSION_DENIED;
     f.s.failCommandsDetail = "API_KEY_INVALID: no";
-    const auto e = THROWN(ApiException, f.service().waitForResult(command));
-    EXPECT_EQ("API_KEY_INVALID", e.code());
+    const auto e = THROWN(TradeOutcomeUnknown, f.service().waitForResult(command));  // the question was refused, not the order
+    EXPECT_EQ("API_KEY_INVALID: API_KEY_INVALID: no", e.cause());
+    EXPECT_EQ(StatusCode::PERMISSION_DENIED, e.statusCode());
     EXPECT_EQ(std::string(command.client_request_id()), e.clientRequestId());
 }
 
@@ -1067,7 +1080,9 @@ TEST(resolve_outcome_throws_the_lost_trade_again_when_the_service_cannot_be_reac
     f.s.failCommands = 1;
     f.s.failCommandsCode = grpc::StatusCode::NOT_FOUND;
     f.s.failCommandsDetail = "TERMINAL_INSTANCE_NOT_FOUND: gone";  // not "no record": the connection is unknown
-    EXPECT_EQ("TERMINAL_INSTANCE_NOT_FOUND", THROWN(ApiException, f.service().resolveOutcome(lost)).code());
+    const auto refused = THROWN(TradeOutcomeUnknown, f.service().resolveOutcome(lost));
+    EXPECT_EQ(lost.clientRequestId(), refused.clientRequestId());
+    EXPECT(refused.cause().find("TERMINAL_INSTANCE_NOT_FOUND") == 0);
 }
 
 TEST(resolve_outcome_takes_a_command_too) {
@@ -1176,7 +1191,7 @@ TEST(every_exception_of_a_trade_carries_its_request_id_and_connection) {
     sdk::TradeOptions options;
     options.clientRequestId = "my-request-1";
     EXPECT_EQ("my-request-1", THROWN(ApiException, f.sugar().buyMarket("NOPE", 1, options)).clientRequestId());
-    EXPECT_EQ("my-request-1", THROWN(ApiException, f.sugar().close("gone", std::nullopt, options)).clientRequestId());
+    EXPECT_EQ("my-request-1", THROWN(ApiException, f.sugar().close("gone", options)).clientRequestId());
     f.account().close();
     EXPECT_EQ("my-request-1", THROWN(ApiException, f.sugar().close("p1", 5, options)).clientRequestId());
 }
@@ -1921,8 +1936,8 @@ TEST(a_slow_handler_gets_the_newest_price_of_every_symbol) {
     std::this_thread::sleep_for(milliseconds(100));
     std::lock_guard<std::mutex> lock(mutex);
     EXPECT_EQ(std::size_t(3), seen.size());  // the first event, then the newest of each symbol
-    EXPECT_EQ("7 60", seen[1]);
-    EXPECT_EQ("8 60", seen[2]);
+    EXPECT_EQ("8 60", seen[1]);  // 8 waits longer: the first price of 7 was delivered at once
+    EXPECT_EQ("7 60", seen[2]);
 }
 
 TEST(a_stream_object_that_was_moved_away_is_harmless) {
@@ -1987,6 +2002,140 @@ TEST(decimal_differences_are_exact) {
     EXPECT_EQ("nothing", difference("1", "2"));
     EXPECT_EQ("nothing", difference("-1", "-2"));
 }
+
+// ---------------------------------------------------------------- after the third review
+
+TEST(a_trade_is_refused_after_a_disconnect_and_after_a_lost_connect_to_another_account) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    sdk::TradeLockerSugar g(*a);
+    a->connect("42", "grant-1");
+    f.s.symbolsDelayMs = 600;
+    auto order = std::async(std::launch::async, [&] { return THROWN(ApiException, g.buyMarket("EURUSD", 1)); });
+    EXPECT(mini::until([&] { return f.s.count("Symbols") == 1; }));
+    a->disconnect();
+    EXPECT_EQ("TERMINAL_INSTANCE_NOT_FOUND", THROWN(ApiException, trade(*a, "PositionClose")).code());
+    f.s.failConnects = 1;
+    f.s.connectCode = grpc::StatusCode::UNAVAILABLE;  // the service may have switched the id to account 2002
+    THROWN(ApiException, a->connect("2002"));
+    EXPECT_EQ("CONNECTION_CHANGED", order.get().code());
+    EXPECT_EQ(0, f.s.count("OrderSend"));
+    EXPECT_EQ(0, f.s.count("PositionClose"));
+    f.s.symbolsDelayMs = 0;
+    a->connect("42");  // the old account again: everything works
+    g.buyMarket("EURUSD", 1);
+    EXPECT_EQ("7", f.s.last<api::PlaceOrderRequest>("OrderSend").symbol_id());
+}
+
+TEST(a_connection_of_an_earlier_run_is_known_after_connect_by_token) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    EXPECT(a->connectionIds().empty());
+    f.s.tokenAccount = "42";
+    a->connectByToken();
+    EXPECT_EQ(std::size_t(1), a->connectionIds().size());
+    EXPECT_EQ(std::string(MY_ID), a->connectionIds()[0]);
+    // what was started now goes on after connect() to the same account
+    std::atomic<int> events{0};
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [&](const api::StreamEvent&) { ++events; };
+    auto stream = a->onQuotes({"7"}, handlers);
+    EXPECT(mini::until([&] { return events >= 1; }));
+    a->connect("42", "grant-1");
+    const int before = events;
+    EXPECT(mini::until([&] { return events >= before + 2; }));
+    EXPECT_EQ(std::size_t(1), a->connectionIds().size());
+    EXPECT(a->disconnectAll().empty());
+    EXPECT_EQ(1, f.s.count("Disconnect"));
+    EXPECT(a->disconnectAll().empty());
+    EXPECT_EQ(1, f.s.count("Disconnect"));  // it is closed, so nothing is sent again
+}
+
+TEST(a_stream_started_before_the_account_was_known_goes_on) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    std::atomic<int> events{0};
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [&](const api::StreamEvent&) { ++events; };
+    auto stream = a->onQuotes({"7"}, handlers);  // a fixed id of an earlier run, nothing was asked yet
+    EXPECT(mini::until([&] { return events >= 1; }));
+    a->connect("42", "grant-1");
+    const int before = events;
+    EXPECT(mini::until([&] { return events >= before + 2; }));
+    a->disconnect();  // from here on the id can become another account
+    a->connect("2002");
+    EXPECT_EQ("CONNECTION_CHANGED", THROWN(ApiException, stream.wait()).code());
+}
+
+TEST(disconnect_all_also_closes_a_fixed_id_that_was_never_connected_here) {
+    Fake f;
+    const auto a = f.client(MY_ID);
+    { sdk::DisconnectAtEnd guard(*a); }
+    EXPECT_EQ(1, f.s.count("Disconnect"));
+    EXPECT_EQ(std::string(MY_ID), f.s.headersOf("Disconnect").id);
+    EXPECT(f.account().disconnectAll().empty());  // no id at all: nothing to do
+    EXPECT_EQ(1, f.s.count("Disconnect"));
+}
+
+TEST(disconnect_all_closes_every_connection_at_the_same_time) {
+    Fake f;
+    for (const char* id : {"42", "43", "44", "45"}) f.account().connect(id, "grant-1");
+    f.s.disconnectDelayMs = 1500;
+    const auto before = std::chrono::steady_clock::now();
+    EXPECT(f.account().disconnectAll().empty());
+    EXPECT(std::chrono::steady_clock::now() - before < milliseconds(4000));  // one after the other would take 6 seconds
+    EXPECT_EQ(4, f.s.count("Disconnect"));
+}
+
+TEST(a_connection_id_with_a_line_break_is_refused_at_once) {
+    Fake f;
+    const auto command = f.sugar().buyMarket("EURUSD", 1);
+    const api::Command raw = command.message();
+    for (const std::string bad : {"0f8fad5b\n", "0f8fad5b\r", "caf\xc3\xa9"}) {
+        sdk::WaitOptions wait;
+        wait.connectionId = bad;
+        THROWN(std::invalid_argument, f.service().waitForResult(command, wait));
+        THROWN(std::invalid_argument, f.service().waitForResult(raw, wait));
+        THROWN(std::invalid_argument, f.service().waitForResult("OrderSend", "request-1", wait));
+        THROWN(std::invalid_argument, f.service().resolveOutcome(TradeOutcomeUnknown("OrderSend", "request-1", StatusCode::UNAVAILABLE, "", bad)));
+        THROWN(std::invalid_argument, f.account().disconnect(bad));
+    }
+    EXPECT_EQ(0, f.s.count("GetCommand"));
+    EXPECT_EQ(0, f.s.count("Disconnect"));
+}
+
+TEST(a_busy_symbol_does_not_push_itself_back_for_ever) {
+    Fake f;
+    f.s.busySymbols = true;  // 7 comes every 5 ms, 8 every 60 ms
+    std::mutex mutex;
+    std::map<std::string, int> seen;
+    int total = 0;
+    sdk::StreamHandlers handlers;
+    handlers.onEvent = [&](const api::StreamEvent& e) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ++seen[std::string(e.quote().symbol_id())];
+            ++total;
+        }
+        std::this_thread::sleep_for(milliseconds(100));
+    };
+    auto stream = f.account().onQuotes({"7", "8"}, handlers);
+    EXPECT(mini::until([&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return total >= 16;
+    }));
+    std::lock_guard<std::mutex> lock(mutex);
+    EXPECT(seen["7"] >= 5);
+    EXPECT(seen["8"] >= 5);
+}
+
+// Units that may be unknown do not compile: "not known" must never mean "everything".
+template <class T, class = void>
+struct CanClose : std::false_type {};
+template <class T>
+struct CanClose<T, std::void_t<decltype(std::declval<sdk::TradeLockerSugar&>().close(std::string(), std::declval<T>()))>> : std::true_type {};
+static_assert(CanClose<Decimal>::value && CanClose<int>::value && CanClose<const char*>::value && CanClose<sdk::TradeOptions>::value);
+static_assert(!CanClose<std::optional<Decimal>>::value && !CanClose<double>::value);
 
 // ---------------------------------------------------------------- values
 

@@ -61,6 +61,7 @@ inline void warnAboutConnections(const std::vector<std::string>& ids) {
 
 /// The main() of every example. `stop` is cancelled on Ctrl+C.
 inline int runSignedIn(void (*example)(sdk::TradeLockerAccount&, const sdk::CancellationToken& stop)) {
+    bool stopped = false;
     try {
         sdk::Options options;
         options.grpcServer = setting("TRADELOCKER_GRPC_SERVER");
@@ -73,7 +74,12 @@ inline int runSignedIn(void (*example)(sdk::TradeLockerAccount&, const sdk::Canc
         const sdk::DisconnectAtEnd disconnect(account, warnAboutConnections);
         account.connect(chosen);
         stop.throwIfStopped();
-        example(account, stop.token());
+        try {
+            example(account, stop.token());
+        } catch (...) {
+            stopped = stop.stopped();
+            throw;
+        }
         return stop.stopped() ? 130 : 0;
     } catch (const Stopped& stopped) {
         std::cerr << stopped.what() << "\n";
@@ -84,7 +90,7 @@ inline int runSignedIn(void (*example)(sdk::TradeLockerAccount&, const sdk::Canc
     } catch (const std::exception& error) {
         std::cerr << error.what() << "\n";
     }
-    return 1;
+    return stopped ? 130 : 1;
 }
 
 }  // namespace examples

@@ -15,11 +15,9 @@ class OpenWarning {
 public:
     ~OpenWarning() {
         if (!mayBeOpen) return;
-        if (id.empty()) {
-            std::cout << "WARNING: a position may be open. Check your account." << std::endl;
-        } else {
-            std::cout << "WARNING: position " << id << " may still be open. Check your account." << std::endl;
-        }
+        const std::string text = id.empty() ? "WARNING: a position may be open. Check your account." : "WARNING: position " + id + " may still be open. Check your account.";
+        std::cout << text << std::endl;
+        if (!std::cout) std::cerr << text << std::endl;  // the output was closed, for example by a pipe
     }
     bool mayBeOpen = false;
     std::string id;
@@ -44,10 +42,11 @@ void print(const char* what, const sdk::TradeCommand& command) {
 void print(const char* what, const sdk::ApiException& error) { std::cout << what << ": " << error.code() << " " << error.message() << std::endl; }
 
 /// Sends the close once, waits for the result and looks whether the position is gone. It is not stopped by Ctrl+C.
+/// Without units it closes the whole position: only for one that this example opened.
 void closeOnce(sdk::TradeLockerSugar& sugar, OpenWarning& warning, const std::optional<sdk::Decimal>& units) {
     sdk::TradeLockerService& service = sugar.service();
     try {
-        print("close", service.waitForResult(sugar.close(warning.id, units)));
+        print("close", service.waitForResult(units ? sugar.close(warning.id, *units) : sugar.close(warning.id)));
     } catch (const sdk::TradeOutcomeUnknown& lost) {
         print("close", lost);  // never sent again: first find out what happened
         try {
@@ -103,6 +102,7 @@ void trading(sdk::TradeLockerAccount& account, const sdk::CancellationToken& sto
         return;
     } catch (...) {
         warning.mayBeOpen = false;  // refused, or never sent
+        if (stop.cancelled()) throw examples::Stopped();
         throw;
     }
     print("buy", bought.command);
@@ -139,6 +139,7 @@ void trading(sdk::TradeLockerAccount& account, const sdk::CancellationToken& sto
             print("protect", error);  // refused, unknown or stopped: the position is closed next
         }
     }
+    if (!bought.filled && bought.position->side() != "buy") return;  // not clear whose position this is: the warning says so
     closeOnce(sugar, warning, bought.filled);
 }
 

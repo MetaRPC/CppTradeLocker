@@ -140,6 +140,9 @@ private:
     std::shared_ptr<State> state_;
 };
 
+/// Internal: what a connection id stood for when an operation began.
+struct PinnedAccount;
+
 /// What you may add to one call.
 struct CallOptions {
     CallOptions() = default;
@@ -152,8 +155,8 @@ struct CallOptions {
     CancellationToken cancel;
     /// Time limit of this call, at most 24 hours. Nothing: the call timeout of the account.
     std::optional<std::chrono::milliseconds> timeout;
-    /// Internal: the account the connection stood for when the operation began.
-    std::shared_ptr<const std::string> pinnedAccount;
+    /// Internal.
+    std::shared_ptr<const PinnedAccount> pinnedAccount;
 };
 
 /// How to reach the service. Every field may stay empty.

@@ -160,7 +160,7 @@ public:
     /// Closes a connection (the current one when none is given) and ends its billing. Open positions and orders stay at the broker. Not retried.
     /// It waits 10 seconds at most, and also works after close().
     void disconnect(const std::optional<std::string>& connectionId = std::nullopt);
-    /// Disconnects every connection in connectionIds(). One that the service does not know any more counts as done. It goes on after an error and never throws.
+    /// Disconnects every connection in connectionIds(), and the current one, all at the same time. One that the service does not know any more counts as done. It goes on after an error and never throws.
     /// Returns the ids that could not be disconnected: they may still be open and billed. Also works after close().
     [[nodiscard]] std::vector<std::string> disconnectAll();
 
@@ -232,6 +232,7 @@ private:
 
 /// Disconnects every connection of an account at the end of a block, also when an exception leaves it, so that nothing stays open and billed.
 /// Make it BEFORE connect(), so that a connect() whose answer was lost is covered too. Ctrl+C ends a program without it: see examples/stop_on_signal.hpp.
+/// An exception that nobody catches ends the program without it too: catch exceptions in main() and in every thread.
 class DisconnectAtEnd {
 public:
     /// `onFailed` (optional) gets the ids that could not be disconnected: they may still be open and billed.

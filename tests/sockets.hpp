@@ -165,7 +165,7 @@ private:
 
 /// What the HTTP/2 server does once it has read a whole gRPC request.
 enum class Answer { RefuseStream, DropConnection, GoAway, ResetStream, BadGateway, GatewayTimeout, OkWithoutReply, UnreadableReply, EmptyReply,
-                    ResetCalm, ResetSecurity, GoAwayCalm, Page401, Page403, Page404, Page429, NoTrailers, Redirect };
+                    ResetCalm, ResetSecurity, GoAwayCalm, Page401, Page403, Page404, Page429, NoTrailers, Redirect, HugeHeaders };
 
 /// A bare HTTP/2 server. It reads each whole request, counts it and then does `answer`.
 class Http2Server {
@@ -260,6 +260,18 @@ private:
                 return sendAll(s, frame(HEADERS, END_HEADERS | END_STREAM, stream, ok));
             case Answer::Redirect:
                 return sendAll(s, frame(HEADERS, END_HEADERS | END_STREAM, stream, std::string("\x08\x03", 2) + "307" + header("location", "/elsewhere")));
+            case Answer::HugeHeaders: {  // an answer that says OK, with more headers than the client takes
+                const std::string value(40000, 'x');
+                std::string size(1, '\x7f');
+                for (std::size_t rest = value.size() - 127; ; rest >>= 7) {
+                    size += static_cast<char>((rest & 127) | (rest > 127 ? 128 : 0));
+                    if (rest <= 127) break;
+                }
+                const std::string block = ok + std::string(1, '\0') + static_cast<char>(5) + "x-big" + size + value;
+                std::string out = frame(HEADERS, 0, stream, block.substr(0, 16000));
+                for (std::size_t at = 16000; at < block.size(); at += 16000) out += frame(9, at + 16000 >= block.size() ? END_HEADERS : 0, stream, block.substr(at, 16000));
+                return sendAll(s, out + frame(HEADERS, END_HEADERS | END_STREAM, stream, trailers));
+            }
             case Answer::DropConnection:
                 return false;
             case Answer::GoAway:

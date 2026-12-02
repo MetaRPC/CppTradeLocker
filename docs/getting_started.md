@@ -44,15 +44,21 @@ The password is sent once and the SDK does not keep it.
 `account.accounts()` lists the accounts of this sign-in. Show the number, the name and demo or live, and let the user choose one. The list can be empty.
 
 ```cpp
-DisconnectAtEnd disconnect(account, [](const std::vector<std::string>& ids) {
-    for (const auto& id : ids) std::cerr << "still connected: " << id << std::endl;
-});
-account.connect(chosen.account_id());
+try {
+    DisconnectAtEnd disconnect(account, [](const std::vector<std::string>& ids) {
+        for (const auto& id : ids) std::cerr << "still connected: " << id << std::endl;
+    });
+    account.connect(chosen.account_id());
+    // work with the account here
+} catch (const std::exception& error) {   // without this an error would end the program and leave the connection open
+    std::cerr << error.what() << std::endl;
+}
 ```
 
 !!! warning "It costs money while connected"
     An open connection is billed until you call `disconnect`. The first hour is the minimum. Closing your program, or `account.close()`, does not stop it.
     `DisconnectAtEnd` disconnects everything at the end of a block, also after an error. Make it before `connect`.
+    Catch exceptions in `main()` and in every thread: one that nobody catches ends the program without disconnecting.
 
 !!! warning "Ctrl+C"
     C++ ends the program at once on Ctrl+C or SIGTERM and runs no destructor. Then the connection stays open and billed, and a position may stay open.
@@ -65,7 +71,7 @@ Call `connect` again with the same account: it asks for the same id, so no secon
 Put your own GUID in `Options::id` to use the same id on every run.
 `connect` and the sign-in calls are never repeated by the SDK.
 
-Connecting again does **not** close the earlier connection. `account.connectionIds()` lists the ones that may be open. `account.disconnect(id)` closes one. `account.disconnectAll()` closes all, goes on after an error,
+Connecting again does **not** close the earlier connection. `account.connectionIds()` lists the ones that may be open. `account.disconnect(id)` closes one. `account.disconnectAll()` closes all at the same time, and a fixed id that an earlier run left open. It goes on after an error,
 and returns the ids that failed. Both wait 10 seconds at most for each connection and also work after `close()`.
 
 ## Trial

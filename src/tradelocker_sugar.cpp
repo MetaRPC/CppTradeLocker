@@ -89,6 +89,8 @@ MarketResult TradeLockerSugar::marketAndWait(const std::string& symbol, const ch
     } catch (const WaitStopped& stopped) {
         if (stopped.last()) result.command = *stopped.last();
         stop(stopped.cause());
+    } catch (const TradeOutcomeUnknown& unknown) {
+        stop("the result could not be read (" + unknown.cause() + ")");
     } catch (const ApiException& error) {
         stop("the result could not be read (" + error.code() + ")");
     } catch (const std::exception& error) {
@@ -204,15 +206,19 @@ TradeCommand TradeLockerSugar::clearProtection(const std::string& positionId, bo
     return service_.account().positionModify(request, callOf(options));
 }
 
-TradeCommand TradeLockerSugar::close(const std::string& positionId, const std::optional<Decimal>& units, const TradeOptions& options) {
+TradeCommand TradeLockerSugar::close(const std::string& positionId, const Decimal& units, const TradeOptions& options) {
     needPosition(positionId);
-    if (units && units->sign() <= 0) throw std::invalid_argument("units must be more than zero");
+    if (units.sign() <= 0) throw std::invalid_argument("units must be more than zero");
+    return closeWith(positionId, dec(units), options);
+}
+
+TradeCommand TradeLockerSugar::close(const std::string& positionId, const TradeOptions& options) {
+    needPosition(positionId);
     const CallOptions call = service_.account().core_->pin(callOf(options));  // for reading the position and for closing it
     TradeOptions fixed = options;
     fixed.connectionId = call.connectionId;
     fixed.pinnedAccount = call.pinnedAccount;
     fixed.clientRequestId = requestId(options.clientRequestId);
-    if (units) return closeWith(positionId, dec(*units), fixed);
     std::optional<api::DecimalValue> size;
     try {
         const auto open = service_.positions(std::nullopt, call);

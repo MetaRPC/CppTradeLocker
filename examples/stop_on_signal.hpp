@@ -27,13 +27,17 @@ public:
     StopOnSignal() {
         received() = 0;
         for (const int signal : signals()) before_.emplace_back(signal, std::signal(signal, handler));
+#ifdef SIGPIPE
+        // Writing to a closed pipe (program | head, or Ctrl+C with program | tee) would end the program at once, with everything left open.
+        before_.emplace_back(SIGPIPE, std::signal(SIGPIPE, SIG_IGN));
+#endif
         watcher_ = std::thread([this] {
             while (!ending_) {
                 if (received() != 0 && !token_.cancelled()) {
                     std::cerr << "Stopping. Please wait until everything is closed." << std::endl;
                     token_.cancel();
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         });
     }

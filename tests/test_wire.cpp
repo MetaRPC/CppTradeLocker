@@ -151,6 +151,52 @@ TEST(wire_a_proxy_page_429_is_an_unknown_outcome) { onceEach(Answer::Page429); }
 TEST(wire_an_answer_without_trailers_is_an_unknown_outcome) { onceEach(Answer::NoTrailers); }
 TEST(wire_a_redirect_is_never_followed) { onceEach(Answer::Redirect); }
 
+namespace {
+
+/// Everything that can happen to an answer, also the statuses that look like refusals.
+const Answer BROKEN[] = {Answer::RefuseStream, Answer::ResetStream, Answer::DropConnection, Answer::GoAway, Answer::BadGateway, Answer::GatewayTimeout, Answer::OkWithoutReply,
+                         Answer::UnreadableReply, Answer::ResetCalm, Answer::ResetSecurity, Answer::GoAwayCalm, Answer::Page401, Answer::Page403, Answer::Page404, Answer::Page429,
+                         Answer::NoTrailers, Answer::Redirect, Answer::HugeHeaders};
+
+std::unique_ptr<sdk::TradeLockerAccount> accountOn(const Http2Server& server) {
+    sdk::Options options;
+    options.apiKey = "key-1";
+    options.callTimeout = milliseconds(3000);
+    return sdk::TestAccess::account(options, channel(server.address(), sdk::TestAccess::channelArguments()));
+}
+
+}  // namespace
+
+TEST(wire_a_trade_is_sent_once_when_the_answer_has_too_many_headers) { onceEach(Answer::HugeHeaders); }
+
+TEST(wire_a_connect_whose_answer_the_network_broke_stays_in_the_list) {
+    for (const Answer answer : BROKEN) {
+        Http2Server server(answer);
+        const auto account = accountOn(server);
+        const auto first = THROWN(sdk::ApiException, account->connect("42", "grant-1"));
+        EXPECT_EQ(std::size_t(1), account->connectionIds().size());
+        EXPECT_EQ(first.connectionId(), account->connectionIds()[0]);
+        EXPECT(server.requests() == 1);
+        const auto second = THROWN(sdk::ApiException, account->connect("42", "grant-1"));  // the same id, so that no second connection is opened
+        EXPECT_EQ(first.connectionId(), second.connectionId());
+        EXPECT_EQ(std::size_t(1), account->connectionIds().size());
+    }
+}
+
+TEST(wire_a_broken_answer_to_a_question_never_looks_like_a_refused_order) {
+    for (const Answer answer : BROKEN) {
+        Http2Server server(answer);
+        const auto account = accountOn(server);
+        sdk::TradeLockerService service(*account);
+        sdk::WaitOptions wait;
+        wait.timeout = milliseconds(900);
+        const TradeOutcomeUnknown lost("OrderSend", "request-1", sdk::StatusCode::UNAVAILABLE, "", "some-connection");
+        EXPECT_EQ("request-1", THROWN(TradeOutcomeUnknown, service.resolveOutcome(lost, wait)).clientRequestId());
+        EXPECT(server.begun() >= 2);  // it asked again
+        THROWN(TradeOutcomeUnknown, service.waitForResult("OrderSend", "request-1", wait));
+    }
+}
+
 TEST(wire_a_refusal_of_the_service_stays_a_refusal) {
     Fake f;
     for (const int code : {grpc::StatusCode::RESOURCE_EXHAUSTED, grpc::StatusCode::PERMISSION_DENIED, grpc::StatusCode::UNAUTHENTICATED, grpc::StatusCode::FAILED_PRECONDITION,

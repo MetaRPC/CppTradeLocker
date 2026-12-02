@@ -54,7 +54,8 @@ try {
 ```
 
 `lost.operation()`, `lost.clientRequestId()` and `lost.connectionId()` name the trade. `resolveOutcome` asks on that connection, also after you connected again.
-When the service cannot be reached it throws the same `TradeOutcomeUnknown` again.
+When the service cannot be reached it throws the same `TradeOutcomeUnknown` again. When the service refuses the question you also get `TradeOutcomeUnknown`, with the reason in `cause()`:
+the question was refused, not the order.
 
 You get this error:
 

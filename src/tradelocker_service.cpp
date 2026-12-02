@@ -28,21 +28,11 @@ std::string lower(std::string text) {
 
 bool isFinal(api::CommandState state) { return state == api::COMPLETED || state == api::REJECTED || state == api::EXPIRED_BEFORE_DISPATCH; }
 
-/// Worth asking again: the service is briefly away or busy, or the link broke.
+/// Worth asking again: the service is briefly away or busy, or the network made the status up. Only a refusal the service really sent ends the questions.
 bool askAgain(const grpc::Status& status) {
     const std::string reason = reasonOf(status.error_message());
-    if (reason == "RATE_LIMITED" || reason == "AUTHORITY_BUSY") return true;
-    switch (status.error_code()) {
-        case grpc::StatusCode::UNAVAILABLE:
-        case grpc::StatusCode::DEADLINE_EXCEEDED:
-            return true;
-        case grpc::StatusCode::INTERNAL:
-        case grpc::StatusCode::UNKNOWN:
-        case grpc::StatusCode::CANCELLED:
-            return reason.empty();
-        default:
-            return false;
-    }
+    return reason == "RATE_LIMITED" || reason == "AUTHORITY_BUSY" || (!isRefusal(status) && (reason.empty() || status.error_code() == grpc::StatusCode::UNAVAILABLE ||
+                                                                                          status.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED));
 }
 
 bool isNoRecord(const grpc::Status& status) {
@@ -189,9 +179,16 @@ struct TradeLockerService::Wait {
     std::optional<TradeCommand> last;  // the newest answer
     std::optional<ApiException> error;
 
+    /// The question was refused or not answered, not the order: the outcome of the order is unknown.
+    TradeOutcomeUnknown unknown(const std::string& operation, const std::string& clientRequestId, const std::string& connectionId) const {
+        return TradeOutcomeUnknown(operation, clientRequestId, error ? error->statusCode() : StatusCode::UNKNOWN,
+                                   error ? error->code() + (error->message().empty() ? "" : ": " + error->message()) : std::string(), connectionId);
+    }
+
     Wait(TradeLockerAccount& account, const std::string& operation, const std::string& clientRequestId, const std::string& connectionId, const std::optional<TradeCommand>& known,
          const WaitOptions& options) {
         needTime(options.timeout, "the timeout of the wait");
+        needSendable(connectionId);
         const auto core = account.core_;
         const auto sent = core->sentOn(connectionId, operation, clientRequestId);
         const bool resting = sent && sent->resting;
@@ -256,7 +253,7 @@ struct TradeLockerService::Wait {
 TradeCommand TradeLockerService::waitOn(const std::string& connectionId, const api::Command& command, const WaitOptions& options) {
     const TradeCommand known(command, connectionId);
     const Wait wait(account_, known.operation(), known.client_request_id(), connectionId, known, options);
-    if (wait.end == Wait::End::Refused) throw *wait.error;
+    if (wait.end == Wait::End::Refused) throw wait.unknown(known.operation(), known.client_request_id(), connectionId);
     return wait.last ? *wait.last : known;  // the last state, whatever it is
 }
 
@@ -274,8 +271,9 @@ TradeCommand TradeLockerService::waitForResult(const api::Command& command, cons
 TradeCommand TradeLockerService::waitForResult(const std::string& operation, const std::string& clientRequestId, const WaitOptions& options) {
     if (operation.empty() || clientRequestId.empty()) throw std::invalid_argument("the operation and the request id are required");
     const auto sent = options.connectionId ? options.connectionId : account_.connectionOf(operation, clientRequestId);
-    const Wait wait(account_, operation, clientRequestId, sent.value_or(account_.id()), std::nullopt, options);
-    if (wait.end == Wait::End::Refused || !wait.last) throw *wait.error;
+    const std::string connectionId = sent.value_or(account_.id());
+    const Wait wait(account_, operation, clientRequestId, connectionId, std::nullopt, options);
+    if (wait.end == Wait::End::Refused || !wait.last) throw wait.unknown(operation, clientRequestId, connectionId);
     return *wait.last;
 }
 
@@ -290,7 +288,7 @@ std::optional<TradeCommand> TradeLockerService::resolveOutcome(const TradeOutcom
         case Wait::End::NoRecord:
             return std::nullopt;
         case Wait::End::Refused:
-            throw *wait.error;
+            throw wait.unknown(lost.operation(), lost.clientRequestId(), connectionId.value_or(account_.id()));
         case Wait::End::Unreachable:
             break;
     }

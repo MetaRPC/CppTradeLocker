@@ -122,28 +122,10 @@ Request withLimit(Request request) {
 bool namesTheNetwork(const std::string& text) {
     std::string small;
     for (const char c : text) small += c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-    for (const char* word : {"stream", "goaway", "http", "received message", "message returned", "no status", "transport", "socket", "proxy", "network", "reset", "handshake", "ping"}) {
+    for (const char* word : {"stream", "goaway", "http", "received message", "message returned", "no status", "transport", "socket", "proxy", "network", "reset", "handshake", "ping", "metadata", "header"}) {
         if (small.find(word) != std::string::npos) return true;
     }
     return small.empty();
-}
-
-/// True when the answer to a trade is a refusal that the service really sent.
-///
-/// gRPC also makes up statuses of its own: for a stream reset, a GOAWAY, a proxy's error page, an answer it cannot use. Such a trade may have run.
-/// UNAVAILABLE, DEADLINE_EXCEEDED, UNKNOWN, INTERNAL and CANCELLED are never a refusal. Of the others gRPC can make up only the four below. gRPC C++ tells
-/// the two apart by the text only. A refusal of the service has a REASON token or a plain text; everything else counts as unknown, to be safe.
-bool isRefusal(const grpc::Status& status) {
-    if (TradeOutcomeUnknown::isUnknown(codeOf(status))) return false;
-    switch (status.error_code()) {
-        case grpc::StatusCode::RESOURCE_EXHAUSTED:
-        case grpc::StatusCode::PERMISSION_DENIED:
-        case grpc::StatusCode::UNAUTHENTICATED:
-        case grpc::StatusCode::UNIMPLEMENTED:
-            return !reasonOf(status.error_message()).empty() || !namesTheNetwork(status.error_message());
-        default:
-            return true;
-    }
 }
 
 /// True when a stream that ended like this is worth subscribing again.
@@ -197,6 +179,24 @@ std::string reasonOf(const std::string& detail) {
     return reason == "CLIENT" || reason == "SERVER" ? std::string() : reason;  // "CLIENT: Received message larger than max" is gRPC's own text
 }
 
+/// True when the answer to a call is a refusal that the service really sent.
+///
+/// gRPC also makes up statuses of its own: for a stream reset, a GOAWAY, a proxy's error page, an answer it cannot use. Such a call may have been executed.
+/// UNAVAILABLE, DEADLINE_EXCEEDED, UNKNOWN, INTERNAL and CANCELLED are never a refusal. Of the others gRPC can make up only the four below. gRPC C++ tells
+/// the two apart by the text only. A refusal of the service has a REASON token or a plain text; everything else counts as unknown, to be safe.
+bool isRefusal(const grpc::Status& status) {
+    if (TradeOutcomeUnknown::isUnknown(codeOf(status))) return false;
+    switch (status.error_code()) {
+        case grpc::StatusCode::RESOURCE_EXHAUSTED:
+        case grpc::StatusCode::PERMISSION_DENIED:
+        case grpc::StatusCode::UNAUTHENTICATED:
+        case grpc::StatusCode::UNIMPLEMENTED:
+            return !reasonOf(status.error_message()).empty() || !namesTheNetwork(status.error_message());
+        default:
+            return true;
+    }
+}
+
 StatusCode codeOf(const grpc::Status& status) { return static_cast<StatusCode>(static_cast<int>(status.error_code())); }
 
 ApiException errorOf(const grpc::Status& status, const std::string& clientRequestId, const std::string& connectionId) {
@@ -205,6 +205,10 @@ ApiException errorOf(const grpc::Status& status, const std::string& clientReques
 }
 
 ApiException closedError() { return ApiException("CLIENT_CLOSED", "This account object is closed.", StatusCode::CANCELLED); }
+
+void needSendable(const std::string& connectionId) {
+    if (!isPrintable(connectionId)) throw std::invalid_argument("the connection id is not valid: it may hold printable ASCII characters only, and no line break");
+}
 
 void needTime(milliseconds time, const char* name) {
     if (time <= milliseconds(0) || time > LONGEST_WAIT) throw std::invalid_argument(std::string(name) + " must be more than zero and at most 24 hours");
@@ -215,9 +219,10 @@ CallOptions AccountCore::pin(const CallOptions& options) const {
     CallOptions pinned = options;
     std::lock_guard<std::mutex> lock(mutex);
     if (!pinned.connectionId) pinned.connectionId = id;
-    if (!isPrintable(*pinned.connectionId)) throw std::invalid_argument("the connection id is not valid");
+    needSendable(*pinned.connectionId);
     const auto found = identities.find(*pinned.connectionId);
-    pinned.pinnedAccount = std::make_shared<const std::string>(found == identities.end() ? std::string() : found->second.account);
+    const Identity now = found == identities.end() ? Identity{} : found->second;
+    pinned.pinnedAccount = std::make_shared<const PinnedAccount>(PinnedAccount{now.account, now.changes});
     return pinned;
 }
 
@@ -235,6 +240,7 @@ TradeCommand AccountCore::trade(const char* operation, grpc::Status (api::Tradin
         throw ApiException("CANCELLED", "The trade was cancelled before it was sent. Nothing was sent.", StatusCode::CANCELLED, clientRequestId, connection);
     }
     try {
+        requireOpenConnection(pinned);
         requireSameAccount(pinned);
     } catch (const ApiException& error) {
         throw ApiException(error.code(), error.message(), error.statusCode(), clientRequestId, connection);
@@ -358,10 +364,18 @@ struct Stream::State {
 
     void put(Item item) {
         std::lock_guard<std::mutex> lock(mutex);
-        for (auto old = waitingItems.begin(); old != waitingItems.end(); ++old) {
-            if (old->key != item.key) continue;
-            waitingItems.erase(old);
-            break;
+        bool againBehind = false;  // the news of a new subscription must stay in front of its events
+        for (auto old = waitingItems.rbegin(); old != waitingItems.rend(); ++old) {
+            if (old->key == item.key && !againBehind) {
+                *old = std::move(item);  // keeps its turn, so that no symbol waits for ever behind a busier one
+                changed.notify_all();
+                return;
+            }
+            if (old->key == item.key) {
+                waitingItems.erase(std::next(old).base());
+                break;
+            }
+            againBehind = againBehind || old->again.has_value();
         }
         waitingItems.push_back(std::move(item));
         changed.notify_all();
@@ -637,7 +651,7 @@ api::ConnectionData TradeLockerAccount::connect(const std::string& accountId, co
     const std::string pendingKey = std::string(request.grant_id()) + "\n" + accountId;
     std::string sendId = core->givenId;
     bool isNew = false;
-    std::optional<AccountCore::Identity> before;
+    bool wasKnown = false;
     {
         std::lock_guard<std::mutex> lock(core->mutex);
         if (sendId.empty()) {
@@ -646,41 +660,63 @@ api::ConnectionData TradeLockerAccount::connect(const std::string& accountId, co
         }
         isNew = std::find(core->openIds.begin(), core->openIds.end(), sendId) == core->openIds.end();
         if (isNew) core->openIds.push_back(sendId);
-        const auto known = core->identities.find(sendId);
-        if (known != core->identities.end()) before = known->second;
+        wasKnown = core->identities.count(sendId) != 0;
         // From now on the id may stand for the new account. What was started for another one must not send anything with it.
         core->identities[sendId].next = accountId;
     }
     api::ConnectionReply reply;
+    bool refused = false;
+    std::optional<ApiException> problem;
     try {
-        reply = core->once(*core->connection, &api::Connection::Stub::Connect, request, CallOptions(sendId));
-        if (reply.data().id().empty() || !isPrintable(std::string(reply.data().id()))) throw ApiException("EMPTY_REPLY", "The answer holds no connection id.", StatusCode::UNKNOWN);
-    } catch (const ApiException& error) {
-        std::lock_guard<std::mutex> lock(core->mutex);
-        if (TradeOutcomeUnknown::isUnknown(error.statusCode())) {  // it may be open: keep the id, and use it again next time
-            if (core->givenId.empty()) core->pendingIds[pendingKey] = sendId;
-            core->identities[sendId] = AccountCore::Identity{accountId, {}, ++core->opened};
-        } else {  // a refusal says nothing about an earlier Connect with this id
-            if (isNew) core->openIds.erase(std::remove(core->openIds.begin(), core->openIds.end(), sendId), core->openIds.end());
-            if (before) {
-                core->identities[sendId].next.clear();
-            } else {
-                core->identities.erase(sendId);
+        core->requireOpen();
+    } catch (const ApiException& error) {  // nothing was sent
+        refused = true;
+        problem = error;
+    }
+    if (!problem) {
+        try {
+            const grpc::Status status = core->call(*core->connection, &api::Connection::Stub::Connect, request, reply, sendId);
+            if (!status.ok()) {
+                refused = isRefusal(status);  // a status that the network made up is none: the connection may be open
+                problem = errorOf(status);
+            } else if (reply.data().id().empty() || !isPrintable(std::string(reply.data().id()))) {
+                problem = ApiException("EMPTY_REPLY", "The answer holds no connection id.", StatusCode::UNKNOWN);
             }
+        } catch (const std::exception& error) {
+            problem = ApiException("INTERNAL", error.what(), StatusCode::INTERNAL);
         }
-        throw ApiException(error.code(), error.message(), error.statusCode(), {}, sendId);
     }
     std::lock_guard<std::mutex> lock(core->mutex);
+    if (problem) {
+        AccountCore::Identity& now = core->identities[sendId];
+        now.next.clear();
+        if (!refused) {  // it may be open: keep the id, and use it again next time
+            if (core->givenId.empty()) core->pendingIds[pendingKey] = sendId;
+            ++now.changes;  // nobody knows which account the id stands for: what was started before must not go on
+            now.opened = ++core->opened;
+            now.account = accountId;
+            now.closed = false;
+        } else {  // a refusal says nothing about an earlier Connect with this id
+            if (isNew) core->openIds.erase(std::remove(core->openIds.begin(), core->openIds.end(), sendId), core->openIds.end());
+            if (!wasKnown) core->identities.erase(sendId);
+        }
+        throw ApiException(problem->code(), problem->message(), problem->statusCode(), {}, sendId);
+    }
     const std::string id(reply.data().id());
     core->pendingIds.erase(pendingKey);
     core->grantId = request.grant_id();
     core->id = id;
     if (id != sendId) {  // a trial key: the service chose the id
-        core->identities.erase(sendId);
         if (isNew) core->openIds.erase(std::remove(core->openIds.begin(), core->openIds.end(), sendId), core->openIds.end());
-        if (std::find(core->openIds.begin(), core->openIds.end(), id) == core->openIds.end()) core->openIds.push_back(id);
+        if (wasKnown) {
+            core->identities[sendId].next.clear();
+        } else {
+            core->identities.erase(sendId);
+        }
     }
-    core->identities[id] = AccountCore::Identity{accountId, {}, ++core->opened};
+    core->confirmOpen(id, accountId);
+    core->identities[id].next.clear();
+    core->identities[id].opened = ++core->opened;  // what was read before this Connect is not valid any more
     return reply.data();
 }
 
@@ -689,6 +725,9 @@ api::ConnectionReply TradeLockerAccount::connectByToken(const CallOptions& optio
     const CallOptions pinned = core->pin(options);
     auto reply = core->read(*core->connection, &api::Connection::Stub::ConnectByToken, api::Empty(), pinned);
     if (!reply.has_data()) throw ApiException("EMPTY_REPLY", "The answer holds no connection.", StatusCode::UNKNOWN);
+    // It is open, so it is billed: disconnectAll() must know it, also when an earlier run opened it.
+    std::lock_guard<std::mutex> lock(core->mutex);
+    core->confirmOpen(*pinned.connectionId, std::string(reply.data().account_id()));
     return reply;
 }
 
@@ -696,7 +735,13 @@ api::ReconnectReply TradeLockerAccount::reconnect(bool force, const CallOptions&
     const auto core = core_;
     api::ReconnectRequest request;
     if (force) request.set_force_reconnection(true);
-    return core->once(*core->connection, &api::Connection::Stub::Reconnect, request, core->pin(options));
+    const CallOptions pinned = core->pin(options);
+    auto reply = core->once(*core->connection, &api::Connection::Stub::Reconnect, request, pinned);
+    if (reply.has_data() && !reply.data().account_id().empty()) {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        core->confirmOpen(*pinned.connectionId, std::string(reply.data().account_id()));
+    }
+    return reply;
 }
 
 void TradeLockerAccount::disconnect(const std::optional<std::string>& connectionId) {
@@ -710,8 +755,10 @@ void TradeLockerAccount::disconnect(const std::optional<std::string>& connection
     if (gone) {
         std::lock_guard<std::mutex> lock(core->mutex);
         core->openIds.erase(std::remove(core->openIds.begin(), core->openIds.end(), id), core->openIds.end());
-        const auto known = core->identities.find(id);
-        if (known != core->identities.end()) known->second.opened = ++core->opened;  // what was read for it is not valid any more
+        AccountCore::Identity& known = core->identities[id];
+        known.opened = ++core->opened;  // what was read for it is not valid any more
+        ++known.changes;
+        known.closed = true;
         for (auto pending = core->pendingIds.begin(); pending != core->pendingIds.end();) {
             pending = pending->second == id ? core->pendingIds.erase(pending) : std::next(pending);
         }
@@ -721,15 +768,36 @@ void TradeLockerAccount::disconnect(const std::optional<std::string>& connection
 
 std::vector<std::string> TradeLockerAccount::disconnectAll() {
     const auto core = core_;
-    std::vector<std::string> failed;
-    for (const std::string& id : connectionIds()) {
+    std::vector<std::string> ids = connectionIds();
+    const std::string current = core->currentId();  // a fixed id may be open from an earlier run of the program
+    if (!current.empty() && !core->identityOf(current).closed && std::find(ids.begin(), ids.end(), current) == ids.end()) ids.push_back(current);
+    std::vector<char> done(ids.size(), 0);
+    const auto one = [&](std::size_t i) {
         try {
-            disconnect(id);
+            disconnect(ids[i]);
+            done[i] = 1;
         } catch (const ApiException& error) {
-            if (error.code() != "TERMINAL_INSTANCE_NOT_FOUND") failed.push_back(id);
-        } catch (const std::exception&) {
-            failed.push_back(id);
+            done[i] = error.code() == "TERMINAL_INSTANCE_NOT_FOUND";
+        } catch (...) {
         }
+    };
+    // All at the same time: one that does not answer must not use up the time of the others.
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i + 1 == ids.size()) {
+            one(i);
+            continue;
+        }
+        try {
+            threads.emplace_back([&one, i] { one(i); });
+        } catch (const std::exception&) {  // no more threads: then one after the other
+            one(i);
+        }
+    }
+    for (auto& thread : threads) thread.join();
+    std::vector<std::string> failed;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (!done[i]) failed.push_back(ids[i]);
     }
     return failed;
 }

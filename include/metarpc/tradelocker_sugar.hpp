@@ -104,9 +104,12 @@ public:
     TradeCommand clearProtection(const std::string& positionId, bool stopLoss = true, bool takeProfit = true, const TradeOptions& options = {});
     /// A price here would mean "true". Use protect() to set a price.
     TradeCommand clearProtection(const std::string& positionId, const char* stopLoss, bool takeProfit = true, const TradeOptions& options = {}) = delete;
-    /// Closes a position, or part of it. Without `units` it first reads the size of the position and then closes ALL of it, also units that were there before
-    /// your order. A position that is not open gives an ApiException with the code POSITION_NOT_FOUND, and nothing is sent.
-    TradeCommand close(const std::string& positionId, const std::optional<Decimal>& units = std::nullopt, const TradeOptions& options = {});
+    /// Closes this many units of a position.
+    /// Units that may be unknown (such as MarketResult::filled) must be checked first, else this does not compile: "not known" must never mean "everything".
+    TradeCommand close(const std::string& positionId, const Decimal& units, const TradeOptions& options = {});
+    /// Reads the size of the position and closes ALL of it, also units that were there before your order.
+    /// A position that is not open gives an ApiException with the code POSITION_NOT_FOUND, and nothing is sent.
+    TradeCommand close(const std::string& positionId, const TradeOptions& options = {});
     /// Closes every open position (of one symbol when given), one after another, and says for each one what happened.
     /// It goes on after a refusal. It stops after a close whose outcome is unknown; the positions after that are in the result with attempted = false.
     /// An answer is not the end: the state can be SUBMITTED. Wait for it, or read the positions again.

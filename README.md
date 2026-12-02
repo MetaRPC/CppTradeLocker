@@ -48,6 +48,7 @@ Set `-DMETARPC_USE_PKG_CONFIG=ON` to use `pkg-config` only.
 
 > **An open connection is billed until you call `disconnect`.** The first hour is the minimum. Closing your program does not stop it.
 > `DisconnectAtEnd` disconnects everything at the end of a block, also after an error. Make it before `connect`. All examples use it.
+> **Catch exceptions in `main()` and in every thread.** An exception that nobody catches ends the program without disconnecting.
 >
 > Connecting again does **not** close the earlier connection. `account.connectionIds()` lists the ones that may be open, `account.disconnect(id)` closes one, and `account.disconnectAll()` closes all and returns the ids that failed.
 

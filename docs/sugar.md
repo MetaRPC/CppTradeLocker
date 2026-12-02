@@ -19,7 +19,8 @@ if (bought.position) {
 | `buyLimit`, `sellLimit`, `buyStop`, `sellStop` | `(symbol, units, price, stopLoss, takeProfit)` |
 | `protect(positionId, stopLoss, takeProfit)` | a value left out is not changed |
 | `clearProtection(positionId, stopLoss, takeProfit)` | removes the stop loss and/or take profit |
-| `close(positionId, units)` | closes a part of a position. Without `units` it reads the size of the position and closes all of it |
+| `close(positionId, units)` | closes this many units of a position |
+| `close(positionId)` | reads the size of the position and closes all of it, also units that were there before your order |
 | `closeAll(symbol)` | closes positions one after another and returns one result for each |
 
 ## A position that was there before
@@ -28,7 +29,7 @@ Some accounts keep one position per symbol and add every order to it. Then `Mark
 
 * `filled` are the units of your order. It is empty when that is not clear, for example when the order went against the position
 * `protect` would change the stop of the whole position, also of the units that were there before
-* `close(id)` would close all of it. Use `close(id, *result.filled)` to close only your units
+* `close(id)` would close all of it. To close only your units: `if (result.filled) sugar.close(id, *result.filled);` When `filled` is empty, stop and check the account
 
 ## Stopping
 

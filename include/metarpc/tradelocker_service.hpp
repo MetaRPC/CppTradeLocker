@@ -29,8 +29,8 @@ struct TradeOptions {
     std::optional<std::string> connectionId;
     /// Stops waiting for the answer. The trade may still happen, so this gives TradeOutcomeUnknown.
     CancellationToken cancel;
-    /// Internal: the account the connection stood for when the operation began.
-    std::shared_ptr<const std::string> pinnedAccount;
+    /// Internal.
+    std::shared_ptr<const PinnedAccount> pinnedAccount;
 };
 
 /// How to wait for the result of a trade.
@@ -96,13 +96,15 @@ public:
     TradeCommand waitForResult(const TradeCommand& command, const WaitOptions& options = {});
     /// The same for a raw message. It does not know its connection: when its request id was used on several, this throws AMBIGUOUS_REQUEST_ID.
     TradeCommand waitForResult(const api::Command& command, const WaitOptions& options = {});
-    /// The same for an operation and a request id you kept. Throws when the service has no record or could not be asked in time.
+    /// The same for an operation and a request id you kept. Throws TradeOutcomeUnknown when the service has no record, could not be asked in time or refused
+    /// the question: a refused question is not a refused order.
     TradeCommand waitForResult(const std::string& operation, const std::string& clientRequestId, const WaitOptions& options = {});
 
     /// Asks what became of a trade whose answer was lost. It waits like waitForResult and never sends the trade again.
     ///
     /// Nothing means the service has no record of it on the connection it was sent on. That alone does not prove that nothing happened: check the positions.
-    /// When the service cannot be reached in time it throws `lost` again. The state may still be EXECUTION_UNKNOWN, which is neither success nor failure.
+    /// When the service cannot be reached in time it throws `lost` again. When the service refuses the question it throws TradeOutcomeUnknown with that reason
+    /// in cause(): the question was refused, not the order. The state may still be EXECUTION_UNKNOWN, which is neither success nor failure.
     std::optional<TradeCommand> resolveOutcome(const TradeOutcomeUnknown& lost, const WaitOptions& options = {});
     /// The same for a command, for example one with the state EXECUTION_UNKNOWN.
     std::optional<TradeCommand> resolveOutcome(const TradeCommand& command, const WaitOptions& options = {});

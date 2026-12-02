@@ -82,6 +82,42 @@ const char* const STILL_OPEN = "WARNING: position p9 may still be open";
 
 }  // namespace
 
+namespace {
+
+void setEnv(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+/// Runs the whole example, sign-in included, and returns its exit code.
+std::string wholeText;
+
+int whole(Fake& f, void (*example)(sdk::TradeLockerAccount&, const sdk::CancellationToken&), const char* number) {
+    setEnv("MRPC_API_KEY", "key-1");
+    setEnv("TRADELOCKER_GRPC_SERVER", "http://" + f.address());
+    setEnv("TRADELOCKER_ACCOUNT_NUMBER", number);
+    setEnv("TRADELOCKER_EMAIL", "a@example.com");
+    setEnv("TRADELOCKER_PASSWORD", "secret");
+    setEnv("TRADELOCKER_SERVER", "DEMO");
+    std::ostringstream out, err;
+    std::streambuf* const before = std::cout.rdbuf(out.rdbuf());
+    std::streambuf* const beforeErr = std::cerr.rdbuf(err.rdbuf());
+    const int code = examples::runSignedIn(example);
+    std::cout.rdbuf(before);
+    std::cerr.rdbuf(beforeErr);
+    wholeText = out.str() + err.str();
+    for (const char* name : {"MRPC_API_KEY", "TRADELOCKER_GRPC_SERVER", "TRADELOCKER_ACCOUNT_NUMBER"}) setEnv(name, "");
+    return code;
+}
+
+void failing(sdk::TradeLockerAccount&, const sdk::CancellationToken&) { throw std::runtime_error("mine"); }
+
+
+}  // namespace
+
 TEST(example_trading_protects_and_closes_what_it_opened) {
     Fake f;
     simpleBroker(f);
@@ -208,6 +244,46 @@ TEST(example_trading_stopped_after_the_buy_closes_once) {
     }
 }
 
+TEST(example_trading_stopped_while_it_reads_the_positions_does_not_buy) {
+    Fake f;
+    simpleBroker(f);
+    f.s.onOpenedOrders = [](int nth, api::Snapshot*) {
+        if (nth != 2) return;  // the last read before the order
+        std::raise(SIGINT);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    };
+    EXPECT_EQ(130, whole(f, trading, "1001"));
+    for (const char* name : TRADES) EXPECT_EQ(0, f.s.count(name));
+    EXPECT_EQ(1, f.s.count("Disconnect"));
+}
+
+TEST(example_a_second_ctrl_c_while_disconnecting_changes_nothing) {
+    Fake f;
+    simpleBroker(f);
+    f.s.disconnectDelayMs = 400;
+    const auto simple = f.s.onTrade;
+    f.s.onTrade = [simple](const std::string& operation, int nth, api::Command* reply) {
+        if (operation == "PositionModify") std::raise(SIGINT);  // the first one, while the stop loss is being set
+        return simple(operation, nth, reply);
+    };
+    std::thread twice([&f] {
+        mini::until([&f] { return f.s.count("Disconnect") == 1; });
+        std::raise(SIGINT);
+    });
+    const int code = whole(f, trading, "1001");
+    twice.join();
+    if (code != 130 || !f.s.positions.empty()) mini::fail(__FILE__, __LINE__, std::to_string(code) + " " + wholeText);
+    EXPECT_EQ(1, f.s.count("Disconnect"));
+}
+
+#ifdef SIGPIPE
+TEST(stop_on_signal_survives_a_closed_pipe) {
+    examples::StopOnSignal stop;
+    std::raise(SIGPIPE);  // the usual answer would end this program
+    EXPECT(!stop.stopped());
+}
+#endif
+
 TEST(stop_on_signal_turns_ctrl_c_into_a_cancelled_token) {
     static volatile std::sig_atomic_t old = 0;
     const auto before = std::signal(SIGINT, [](int) { old = 1; });
@@ -227,39 +303,6 @@ TEST(stop_on_signal_turns_ctrl_c_into_a_cancelled_token) {
     std::signal(SIGINT, before == SIG_ERR ? SIG_DFL : before);
     EXPECT(!examples::StopOnSignal().stopped());  // an earlier signal does not count
 }
-
-namespace {
-
-void setEnv(const char* name, const std::string& value) {
-#ifdef _WIN32
-    _putenv_s(name, value.c_str());
-#else
-    setenv(name, value.c_str(), 1);
-#endif
-}
-
-/// Runs the whole example, sign-in included, and returns its exit code.
-int whole(Fake& f, void (*example)(sdk::TradeLockerAccount&, const sdk::CancellationToken&), const char* number) {
-    setEnv("MRPC_API_KEY", "key-1");
-    setEnv("TRADELOCKER_GRPC_SERVER", "http://" + f.address());
-    setEnv("TRADELOCKER_ACCOUNT_NUMBER", number);
-    setEnv("TRADELOCKER_EMAIL", "a@example.com");
-    setEnv("TRADELOCKER_PASSWORD", "secret");
-    setEnv("TRADELOCKER_SERVER", "DEMO");
-    std::ostringstream out, err;
-    std::streambuf* const before = std::cout.rdbuf(out.rdbuf());
-    std::streambuf* const beforeErr = std::cerr.rdbuf(err.rdbuf());
-    const int code = examples::runSignedIn(example);
-    std::cout.rdbuf(before);
-    std::cerr.rdbuf(beforeErr);
-    for (const char* name : {"MRPC_API_KEY", "TRADELOCKER_GRPC_SERVER", "TRADELOCKER_ACCOUNT_NUMBER"}) setEnv(name, "");
-    return code;
-}
-
-void failing(sdk::TradeLockerAccount&, const sdk::CancellationToken&) { throw std::runtime_error("mine"); }
-
-
-}  // namespace
 
 TEST(examples_always_disconnect) {
     Fake f;
