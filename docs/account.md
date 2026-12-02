@@ -1,5 +1,13 @@
 # TradeLockerAccount
 
+The code on this page needs:
+
+```cpp
+#include <metarpc/tradelocker.hpp>
+#include <iostream>
+using namespace metarpc::tradelocker;
+```
+
 The low layer. One method per API call. Messages are in the namespace `metarpc::tradelocker::api`.
 Every method waits for its answer. Several threads may use one account at the same time.
 

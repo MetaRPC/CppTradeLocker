@@ -251,9 +251,10 @@ struct TradeLockerService::Wait {
 };
 
 TradeCommand TradeLockerService::waitOn(const std::string& connectionId, const api::Command& command, const WaitOptions& options) {
-    const TradeCommand known(command, connectionId);
-    const Wait wait(account_, known.operation(), known.client_request_id(), connectionId, known, options);
-    if (wait.end == Wait::End::Refused) throw wait.unknown(known.operation(), known.client_request_id(), connectionId);
+    const std::string id = canonicalId(connectionId);
+    const TradeCommand known(command, id);
+    const Wait wait(account_, known.operation(), known.client_request_id(), id, known, options);
+    if (wait.end == Wait::End::Refused) throw wait.unknown(known.operation(), known.client_request_id(), id);
     return wait.last ? *wait.last : known;  // the last state, whatever it is
 }
 
@@ -271,7 +272,7 @@ TradeCommand TradeLockerService::waitForResult(const api::Command& command, cons
 TradeCommand TradeLockerService::waitForResult(const std::string& operation, const std::string& clientRequestId, const WaitOptions& options) {
     if (operation.empty() || clientRequestId.empty()) throw std::invalid_argument("the operation and the request id are required");
     const auto sent = options.connectionId ? options.connectionId : account_.connectionOf(operation, clientRequestId);
-    const std::string connectionId = sent.value_or(account_.id());
+    const std::string connectionId = canonicalId(sent.value_or(account_.id()));
     const Wait wait(account_, operation, clientRequestId, connectionId, std::nullopt, options);
     if (wait.end == Wait::End::Refused || !wait.last) throw wait.unknown(operation, clientRequestId, connectionId);
     return *wait.last;
@@ -281,14 +282,15 @@ std::optional<TradeCommand> TradeLockerService::resolveOutcome(const TradeOutcom
     std::optional<std::string> connectionId = options.connectionId;
     if (!connectionId && !lost.connectionId().empty()) connectionId = lost.connectionId();
     if (!connectionId) connectionId = account_.connectionOf(lost.operation(), lost.clientRequestId());
-    const Wait wait(account_, lost.operation(), lost.clientRequestId(), connectionId.value_or(account_.id()), std::nullopt, options);
+    const std::string id = canonicalId(connectionId.value_or(account_.id()));
+    const Wait wait(account_, lost.operation(), lost.clientRequestId(), id, std::nullopt, options);
     switch (wait.end) {
         case Wait::End::Answered:
             return wait.last;
         case Wait::End::NoRecord:
             return std::nullopt;
         case Wait::End::Refused:
-            throw wait.unknown(lost.operation(), lost.clientRequestId(), connectionId.value_or(account_.id()));
+            throw wait.unknown(lost.operation(), lost.clientRequestId(), id);
         case Wait::End::Unreachable:
             break;
     }
@@ -297,7 +299,7 @@ std::optional<TradeCommand> TradeLockerService::resolveOutcome(const TradeOutcom
 
 std::optional<TradeCommand> TradeLockerService::resolveOutcome(const TradeCommand& command, const WaitOptions& options) {
     needCommand(command);
-    const std::string connectionId = options.connectionId.value_or(command.connectionId());
+    const std::string connectionId = canonicalId(options.connectionId.value_or(command.connectionId()));
     if (isFinal(command.state())) return TradeCommand(command.message(), connectionId);
     WaitOptions on = options;
     on.connectionId = connectionId;

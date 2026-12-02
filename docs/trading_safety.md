@@ -3,13 +3,21 @@
 The five trading calls are `orderSend`, `orderCancel`, `orderModify`, `positionClose` and `positionModify`.
 **The SDK sends each of them exactly once.** Sending an order twice could open two positions.
 
+The code on this page needs:
+
+```cpp
+#include <metarpc/tradelocker.hpp>
+#include <iostream>
+using namespace metarpc::tradelocker;
+```
+
 ## From the order to the close
 
 ```cpp
 TradeLockerService service(account);
 TradeLockerSugar sugar(service);
 
-MarketResult bought = sugar.buyMarketAndWait("EURUSD", 1000);   // send, wait for the result, find the position
+MarketResult bought = sugar.buyMarketAndWait("EURUSD", 1000);   // send, wait for the result, read its position
 if (!bought.position || bought.existedBefore || !bought.filled) {
     std::cout << "WARNING: " << bought.note << std::endl;         // check your positions before you do anything else
     return;
@@ -20,7 +28,7 @@ service.waitForResult(sugar.close(id, *bought.filled));           // only the un
 ```
 
 `examples/trading.cpp` is the full flow: it does not start when the symbol already has a position, it still tries once to close when the stop loss is refused,
-it handles Ctrl+C, and on every way out it prints a warning unless the position is known to be closed.
+it handles Ctrl+C, it touches only the position that the order itself names, and on every way out it prints a warning unless the position is known to be closed.
 
 An answer can be `SUBMITTED`, without a position id. Never use `command.position_id()` before you waited for the result.
 On TradeLocker every accepted order answers `SUBMITTED` first. The position id comes later.

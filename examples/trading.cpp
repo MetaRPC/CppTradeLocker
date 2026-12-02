@@ -3,7 +3,9 @@
 #include "sign_in.hpp"
 
 #include <chrono>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 
 namespace sdk = metarpc::tradelocker;
@@ -11,16 +13,38 @@ namespace sdk = metarpc::tradelocker;
 namespace {
 
 /// Prints a warning at the end of the example, whatever the way out is, unless the position is known to be closed.
+/// When the window is closed it prints it at once, before anything else.
 class OpenWarning {
 public:
     ~OpenWarning() {
-        if (!mayBeOpen) return;
-        const std::string text = id.empty() ? "WARNING: a position may be open. Check your account." : "WARNING: position " + id + " may still be open. Check your account.";
+        examples::closeComesFirst() = false;
+        print();
+    }
+    void print() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!mayBeOpen_) return;
+        const std::string text = id_.empty() ? "WARNING: a position may be open. Check your account." : "WARNING: position " + id_ + " may still be open. Check your account.";
         std::cout << text << std::endl;
         if (!std::cout) std::cerr << text << std::endl;  // the output was closed, for example by a pipe
     }
-    bool mayBeOpen = false;
-    std::string id;
+    void mayBeOpen(bool open) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        mayBeOpen_ = open;
+        examples::closeComesFirst() = open;
+    }
+    void position(const std::string& id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        id_ = id;
+    }
+    std::string id() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return id_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    bool mayBeOpen_ = false;
+    std::string id_;
 };
 
 /// Two percent below a price, with the same number of decimals. Whole numbers only: no binary floating point.
@@ -41,12 +65,13 @@ void print(const char* what, const sdk::TradeCommand& command) {
 
 void print(const char* what, const sdk::ApiException& error) { std::cout << what << ": " << error.code() << " " << error.message() << std::endl; }
 
-/// Sends the close once, waits for the result and looks whether the position is gone. It is not stopped by Ctrl+C.
-/// Without units it closes the whole position: only for one that this example opened.
-void closeOnce(sdk::TradeLockerSugar& sugar, OpenWarning& warning, const std::optional<sdk::Decimal>& units) {
+/// Sends the close of exactly these units once, waits for the result and looks whether the position is gone. It is not stopped by Ctrl+C.
+void closeOnce(sdk::TradeLockerSugar& sugar, OpenWarning& warning, const sdk::Decimal& units) {
     sdk::TradeLockerService& service = sugar.service();
+    const std::string id = warning.id();
     try {
-        print("close", service.waitForResult(units ? sugar.close(warning.id, *units) : sugar.close(warning.id)));
+        examples::closeComesFirst() = false;  // it is sent now
+        print("close", service.waitForResult(sugar.close(id, units)));
     } catch (const sdk::TradeOutcomeUnknown& lost) {
         print("close", lost);  // never sent again: first find out what happened
         try {
@@ -62,15 +87,37 @@ void closeOnce(sdk::TradeLockerSugar& sugar, OpenWarning& warning, const std::op
         if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(500));
         try {
             bool open = false;
-            for (const auto& position : service.positions()) open = open || position.id() == warning.id;
+            for (const auto& position : service.positions()) open = open || position.id() == id;
             if (open) continue;
-            warning.mayBeOpen = false;
-            std::cout << "position " << warning.id << " is closed" << std::endl;
+            warning.mayBeOpen(false);
+            std::cout << "position " << id << " is closed" << std::endl;
             return;
         } catch (const sdk::ApiException& error) {
             print("reading the positions", error);
+            if (error.code() == "TERMINAL_INSTANCE_NOT_FOUND") return;  // disconnected, because the window was closed
         }
     }
+}
+
+/// After a stop: asks what became of the order (it only reads) and returns the position that the order itself names. Any other position may be somebody else's.
+std::optional<sdk::api::Position> ownPosition(sdk::TradeLockerService& service, const sdk::TradeOutcomeUnknown& lost) {
+    try {
+        sdk::WaitOptions wait;
+        wait.timeout = std::chrono::seconds(10);
+        const auto command = service.resolveOutcome(lost, wait);
+        if (!command) return std::nullopt;
+        const std::string id = command->position_id().empty() ? std::string(command->confirmed_position().id()) : command->position_id();
+        if (id.empty()) return std::nullopt;
+        for (int attempt = 0; attempt < 5; ++attempt) {  // a new position can take a moment to appear
+            if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            for (const auto& position : service.positions()) {
+                if (position.id() == id) return position;
+            }
+        }
+    } catch (const sdk::ApiException& error) {
+        print("asking about the order", error);
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -86,45 +133,44 @@ void trading(sdk::TradeLockerAccount& account, const sdk::CancellationToken& sto
     if (stop.cancelled()) throw examples::Stopped();  // nothing was sent yet
 
     OpenWarning warning;
+    const examples::AtWindowClose closed([&warning] { warning.print(); });
     sdk::MarketResult bought;
     bool stopped = false;
     try {
-        warning.mayBeOpen = true;
+        warning.mayBeOpen(true);
         sdk::TradeOptions options;
         options.cancel = stop;
-        bought = sugar.buyMarketAndWait("EURUSD", units, options);  // sends the order once, waits for the result and finds the position
-    } catch (const sdk::MarketStopped& stop_) {
-        print("buy", stop_);
-        bought = stop_.result();
-        stopped = true;
+        bought = sugar.buyMarketAndWait("EURUSD", units, options);  // sends the order once, waits for the result and reads its position
     } catch (const sdk::TradeOutcomeUnknown& lost) {
-        print("buy", lost);  // nobody knows. Never send it again blindly
-        return;
+        print("buy", lost);  // stopped, or nobody knows what happened. Never send it again blindly
+        if (!stop.cancelled()) return;
+        stopped = true;
+        bought.position = ownPosition(service, lost);
+        if (bought.position) {
+            const auto size = sdk::toDecimal(bought.position->quantity());
+            const auto rest = size ? sdk::Decimal::difference(units, *size) : std::nullopt;
+            if (bought.position->side() == "buy" && rest && rest->sign() >= 0) bought.filled = size;  // more than we ordered is not only ours
+        }
     } catch (...) {
-        warning.mayBeOpen = false;  // refused, or never sent
+        warning.mayBeOpen(false);  // refused, or never sent
         if (stop.cancelled()) throw examples::Stopped();
         throw;
     }
-    print("buy", bought.command);
-    if (!bought.note.empty()) std::cout << bought.note << std::endl;
-    if (bought.command.state() == sdk::api::REJECTED || bought.command.state() == sdk::api::EXPIRED_BEFORE_DISPATCH) {
-        warning.mayBeOpen = false;
-        return;
-    }
-    if (stopped && !bought.position) {  // there was no EURUSD position before, so a single one now is the one of this order
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        const auto now = service.positions("EURUSD");
-        if (now.size() == 1 && now[0].side() == "buy") {
-            bought.position = now[0];
-            bought.filled = sdk::toDecimal(now[0].quantity());
+    if (!stopped) {
+        print("buy", bought.command);
+        if (!bought.note.empty()) std::cout << bought.note << std::endl;
+        if (bought.command.state() == sdk::api::REJECTED || bought.command.state() == sdk::api::EXPIRED_BEFORE_DISPATCH) {
+            warning.mayBeOpen(false);
+            return;
         }
     }
-    if (!bought.position) return;
-    warning.id = std::string(bought.position->id());
-    std::cout << "position " << warning.id << " size " << bought.position->quantity().value() << std::endl;
+    if (!bought.position) return;  // not known which position is ours: the warning says so, and nothing is closed or changed
+    warning.position(std::string(bought.position->id()));
+    std::cout << "position " << warning.id() << " size " << bought.position->quantity().value() << std::endl;
+    if (!bought.filled) return;  // not known how much of it is ours
 
     if (bought.existedBefore) {  // opened by somebody else in the meantime: its stop is not ours, and only our own units may be closed
-        if (bought.filled && bought.filled->sign() > 0) closeOnce(sugar, warning, bought.filled);
+        closeOnce(sugar, warning, *bought.filled);
         return;
     }
     const auto price = sdk::toDecimal(bought.position->price());
@@ -134,13 +180,12 @@ void trading(sdk::TradeLockerAccount& account, const sdk::CancellationToken& sto
             options.cancel = stop;
             sdk::WaitOptions wait;
             wait.cancel = stop;
-            print("protect", service.waitForResult(sugar.protect(warning.id, twoPercentBelow(*price), std::nullopt, options), wait));
+            print("protect", service.waitForResult(sugar.protect(warning.id(), twoPercentBelow(*price), std::nullopt, options), wait));
         } catch (const sdk::ApiException& error) {
             print("protect", error);  // refused, unknown or stopped: the position is closed next
         }
     }
-    if (!bought.filled && bought.position->side() != "buy") return;  // not clear whose position this is: the warning says so
-    closeOnce(sugar, warning, bought.filled);
+    closeOnce(sugar, warning, *bought.filled);
 }
 
 #ifndef METARPC_EXAMPLES_NO_MAIN

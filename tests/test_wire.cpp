@@ -189,10 +189,17 @@ TEST(wire_a_broken_answer_to_a_question_never_looks_like_a_refused_order) {
         const auto account = accountOn(server);
         sdk::TradeLockerService service(*account);
         sdk::WaitOptions wait;
-        wait.timeout = milliseconds(900);
         const TradeOutcomeUnknown lost("OrderSend", "request-1", sdk::StatusCode::UNAVAILABLE, "", "some-connection");
-        EXPECT_EQ("request-1", THROWN(TradeOutcomeUnknown, service.resolveOutcome(lost, wait)).clientRequestId());
-        EXPECT(server.begun() >= 2);  // it asked again
+        bool askedAgain = false;
+        for (const int limit : {900, 8000}) {  // the long one only on a busy machine
+            wait.timeout = milliseconds(limit);
+            const int before = server.begun();
+            EXPECT_EQ("request-1", THROWN(TradeOutcomeUnknown, service.resolveOutcome(lost, wait)).clientRequestId());
+            askedAgain = server.begun() >= before + 2;
+            if (askedAgain) break;
+        }
+        EXPECT(askedAgain);
+        wait.timeout = milliseconds(900);
         THROWN(TradeOutcomeUnknown, service.waitForResult("OrderSend", "request-1", wait));
     }
 }

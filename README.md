@@ -31,11 +31,27 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-To use it in your own project:
+To use it in your own project, start in an empty folder:
+
+```bash
+git clone https://github.com/MetaRPC/CppTradeLocker.git
+```
+
+Put this into `CMakeLists.txt`, and the program of the quick start into `main.cpp`:
 
 ```cmake
+cmake_minimum_required(VERSION 3.24)
+project(my_app CXX)
 add_subdirectory(CppTradeLocker)
+add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE metarpc::cpptradelocker)
+```
+
+Then build it:
+
+```bash
+cmake -G Ninja -B build
+cmake --build build
 ```
 
 **Why there are no generated files here.** Generated C++ code works with exactly one protobuf version. So this repository holds only
@@ -54,7 +70,10 @@ Set `-DMETARPC_USE_PKG_CONFIG=ON` to use `pkg-config` only.
 
 > **Ctrl+C:** C++ ends the program at once and runs no destructor, so the connection stays open and billed, and a position may stay open.
 > [stop_on_signal.hpp](examples/stop_on_signal.hpp) turns Ctrl+C into a cancelled token. The examples use it: before the buy they stop, after the buy they try once to close,
-> they always disconnect, and they print a warning when a position or a connection may still be open.
+> they disconnect, and they print a warning when a position or a connection may still be open.
+>
+> **Closing the window on Windows:** Windows ends the program after about 5 seconds. The examples print their warnings first, then close and disconnect at the same time.
+> What takes longer than about 4 seconds may stay open. Nothing helps against the Task Manager or a power cut: check your account, and disconnect with the connection id.
 
 ## Quick start
 
@@ -113,7 +132,7 @@ Set the environment variable `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` to a PEM file, o
 
 The build makes one program of each, for example `./build/quickstart`. They read `MRPC_API_KEY` and
 `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`, `TRADELOCKER_SERVER`.
-They show your accounts, let you choose a demo account, refuse live ones, and always disconnect at the end.
+They show your accounts, let you choose a demo account, refuse live ones, and disconnect at the end.
 
 ## Three layers
 
@@ -134,6 +153,7 @@ They show your accounts, let you choose a demo account, refuse live ones, and al
 - `EXECUTION_UNKNOWN` is neither success nor failure. Ask with `resolveOutcome`, then check your positions.
 - **An order the broker refuses is not an error.** The command has the state `REJECTED` and an `error_code`. Always read the state.
 - **One operation stays on one connection and one account**, also when another thread connects another account meanwhile, or uses the same id for another account.
+- **Only the position that the service names belongs to your order.** `MarketResult::position` is empty when the service names none. `candidates` then shows what changed, but any of them may be somebody else's. Size and time prove nothing.
 - **On some accounts an order changes a position that was there before.** `MarketResult` then says `existedBefore`, and `filled` are the units of your order. `close(id)` closes all of the position.
 - **Cancelling is never swallowed.** After the order was sent it ends in `TradeOutcomeUnknown` (`MarketStopped`, `CloseAllStopped`, `WaitStopped`), which holds what is known.
 - Without a key the SDK uses `TRIAL`: about 15 minutes, 3 connections per sign-in, connection ids chosen by the service. Never trade unattended with it. `account.isTrial()` tells you.

@@ -140,6 +140,7 @@ public:
     /// Time limit of one ordinary call.
     void setCallTimeout(std::chrono::milliseconds timeout);
     /// Closes the network channel, stops the streams and the calls on their way. It does not disconnect the account; disconnect() does.
+    /// A connect() that is on its way goes on until its own time limit: cut off, it could leave a connection open.
     void close();
 
     // ------------------------------------------------------------ sign-in
@@ -158,10 +159,11 @@ public:
     /// Repairs the broker link of a connection. `force` rebuilds it even when it is alive. Nothing is sent to the market. Not retried.
     api::ReconnectReply reconnect(bool force = false, const CallOptions& options = {});
     /// Closes a connection (the current one when none is given) and ends its billing. Open positions and orders stay at the broker. Not retried.
-    /// It waits 10 seconds at most, and also works after close().
+    /// It waits first for a connect() of the same id that is on its way. Then it takes 10 seconds at most. After a connect() without a clear answer it asks
+    /// again for 5 seconds before it believes that the connection does not exist. It also works after close().
     void disconnect(const std::optional<std::string>& connectionId = std::nullopt);
     /// Disconnects every connection in connectionIds(), and the current one, all at the same time. One that the service does not know any more counts as done. It goes on after an error and never throws.
-    /// Returns the ids that could not be disconnected: they may still be open and billed. Also works after close().
+    /// It waits first for every connect() that is on its way. Returns the ids that could not be disconnected: they may still be open and billed. Also works after close().
     [[nodiscard]] std::vector<std::string> disconnectAll();
 
     // ------------------------------------------------------------ reads

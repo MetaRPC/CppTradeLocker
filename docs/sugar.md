@@ -2,6 +2,14 @@
 
 The top layer: one line per trade. Quantities are units, not lots.
 
+The code on this page needs:
+
+```cpp
+#include <metarpc/tradelocker.hpp>
+#include <iostream>
+using namespace metarpc::tradelocker;
+```
+
 ```cpp
 TradeLockerSugar sugar(account);
 MarketResult bought = sugar.buyMarketAndWait("EURUSD", 1000);
@@ -9,12 +17,21 @@ if (bought.position) {
     std::cout << "open: " << bought.position->quantity().value() << std::endl;   // the real size
 } else {
     std::cout << bought.note << std::endl;                                        // a position may be open: check
+    for (const auto& p : bought.candidates) std::cout << "new or changed: " << p.id() << std::endl;   // may be somebody else's: do not close it blindly
 }
 ```
 
+## Which position is yours
+
+Only the position that the service names in the command is the position of your order. Another program, or you by hand, can open one of the same size at the same moment.
+
+* `position` is empty when the service names none, or when it is not there. Then `filled` is empty too, `candidates` lists the positions of the symbol that are new or different now, and `note` says so in words. Look, but do not close them blindly
+* `filled` is never more than you ordered. When the numbers do not fit, it is empty
+* `olderChanged` lists positions that were there before and are gone, smaller or on the other side now. Your order may have closed them. Do not send it again as if nothing had happened
+
 | Method | What it does |
 | :-- | :-- |
-| `buyMarketAndWait`, `sellMarketAndWait` | `(symbol, units)`: sends, waits for the result, finds the position |
+| `buyMarketAndWait`, `sellMarketAndWait` | `(symbol, units)`: sends, waits for the result, reads the position the service names |
 | `buyMarket`, `sellMarket` | `(symbol, units)`: sends and returns the first answer, which can be `SUBMITTED` without a position id |
 | `buyLimit`, `sellLimit`, `buyStop`, `sellStop` | `(symbol, units, price, stopLoss, takeProfit)` |
 | `protect(positionId, stopLoss, takeProfit)` | a value left out is not changed |

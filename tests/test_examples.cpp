@@ -5,9 +5,11 @@
 
 #include <csignal>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 void quickstart(sdk::TradeLockerAccount& account, const sdk::CancellationToken& stop);
 void streaming(sdk::TradeLockerAccount& account, const sdk::CancellationToken& stop);
@@ -65,7 +67,10 @@ void simpleBroker(Fake& f) {
     f.s.tradeState = api::COMPLETED;
     f.s.onTrade = [&f](const std::string& operation, int, api::Command*) {
         std::lock_guard<std::mutex> lock(f.s.mutex);
-        if (operation == "OrderSend") f.s.positions.push_back(position("p9", "7", "1000.50"));
+        if (operation == "OrderSend") {
+            f.s.positions.push_back(position("p9", "7", "1000"));
+            f.s.commandPositionId = "p9";
+        }
         if (operation == "PositionClose") f.s.positions.clear();
         return grpc::Status::OK;
     };
@@ -125,7 +130,7 @@ TEST(example_trading_protects_and_closes_what_it_opened) {
     EXPECT(has(text, "buy: COMPLETED") && has(text, "protect: COMPLETED") && has(text, "close: COMPLETED") && has(text, "is closed"));
     EXPECT(!has(text, "WARNING"));
     EXPECT_EQ("p9", f.s.last<api::ClosePositionRequest>("PositionClose").position_id());
-    EXPECT_EQ("1000.50", f.s.last<api::ClosePositionRequest>("PositionClose").quantity().value());
+    EXPECT_EQ("1000", f.s.last<api::ClosePositionRequest>("PositionClose").quantity().value());
     EXPECT_EQ("1000", f.s.last<api::PlaceOrderRequest>("OrderSend").quantity().value());
     EXPECT_EQ("1.07800", f.s.last<api::ModifyPositionRequest>("PositionModify").stop_loss().value().value());
 }
@@ -199,7 +204,7 @@ TEST(example_trading_closes_only_its_own_units_of_an_older_position) {
     f.s.onTrade = [&f](const std::string& operation, int, api::Command* reply) {
         std::lock_guard<std::mutex> lock(f.s.mutex);
         if (operation == "OrderSend") {
-            reply->clear_position_id();
+            reply->set_position_id("p9");
             f.s.positions = {position("p9", "7", "6000")};
         }
         if (operation == "PositionClose") f.s.positions = {position("p9", "7", "5000")};
@@ -214,6 +219,99 @@ TEST(example_trading_closes_only_its_own_units_of_an_older_position) {
     EXPECT_EQ(1, f.s.count("PositionClose"));
     EXPECT_EQ("1000", f.s.last<api::ClosePositionRequest>("PositionClose").quantity().value());
     EXPECT(has(text, "open before the order"));
+}
+
+TEST(example_trading_never_touches_a_position_that_is_not_its_own) {
+    // Somebody else buys at the same moment. The size proves nothing: it can be the same.
+    for (const char* size : {"1000", "5000"}) {
+        for (const std::string how : {"no position id", "lost answer", "stopped", "stopped, and the order was killed", "more than ordered"}) {
+            Fake f;
+            f.s.positions.clear();
+            f.s.tradeState = api::COMPLETED;
+            sdk::CancellationToken stop;
+            f.s.onTrade = [&](const std::string& operation, int, api::Command* reply) {
+                if (operation != "OrderSend") return grpc::Status::OK;
+                std::lock_guard<std::mutex> lock(f.s.mutex);
+                f.s.positions = {position("p5", "7", how == "more than ordered" ? "5000" : size)};
+                reply->clear_position_id();
+                if (how == "more than ordered") reply->set_position_id("p5");
+                if (how.compare(0, 7, "stopped") == 0) stop.cancel();
+                if (how == "lost answer") return grpc::Status(grpc::StatusCode::UNAVAILABLE, "");
+                return grpc::Status::OK;
+            };
+            if (how == "stopped, and the order was killed") f.s.commandPositionId = "p6";
+            const auto text = run(f, trading, stop);
+            EXPECT(has(text, how == "more than ordered" ? "WARNING: position p5 may still be open" : "WARNING: a position may be open"));
+            EXPECT_EQ(1, f.s.count("OrderSend"));
+            EXPECT_EQ(0, f.s.count("PositionModify"));
+            EXPECT_EQ(0, f.s.count("PositionClose"));
+        }
+    }
+}
+
+TEST(example_trading_prints_its_warnings_first_when_the_window_is_closed) {
+    Fake f;
+    simpleBroker(f);
+    const auto simple = f.s.onTrade;
+    std::string atOnce;
+    std::ostringstream* shown = nullptr;
+    f.s.onTrade = [&, simple](const std::string& operation, int nth, api::Command* reply) {
+        if (operation == "PositionModify") {
+            std::thread([] { examples::StopOnSignal::windowClosed(); }).detach();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // a slow broker
+        }
+        if (operation == "PositionClose") std::this_thread::sleep_for(std::chrono::milliseconds(6000));  // longer than Windows waits
+        return simple(operation, nth, reply);
+    };
+    static_cast<void>(shown);
+    const auto began = std::chrono::steady_clock::now();
+    auto disconnected = std::async(std::launch::async, [&] {
+        mini::until([&] { return f.s.count("PositionModify") == 1; });
+        const auto from = std::chrono::steady_clock::now();
+        return mini::until([&] { return f.s.count("Disconnect") >= 1 && f.s.count("PositionClose") == 1; }) && std::chrono::steady_clock::now() - from < std::chrono::milliseconds(4000);
+    });
+    whole(f, trading, "1001");
+    EXPECT(disconnected.get());  // the Disconnect did not wait for the slow close, and the close was sent
+    const auto window = wholeText.find("The window was closed"), position = wholeText.find(STILL_OPEN), connection = wholeText.find("may stay open and billed");
+    EXPECT(position != std::string::npos && window != std::string::npos && connection != std::string::npos);
+    EXPECT(std::chrono::steady_clock::now() - began < std::chrono::seconds(60));
+    EXPECT_EQ(1, f.s.count("PositionClose"));
+    EXPECT(f.s.log.size() > 2);
+    std::size_t close = 0, disconnect = 0;
+    for (std::size_t i = 0; i < f.s.log.size(); ++i) {
+        if (f.s.log[i].first == "PositionClose") close = i;
+        if (f.s.log[i].first == "Disconnect" && disconnect == 0) disconnect = i;
+    }
+    EXPECT(close < disconnect);  // in this order, but without waiting
+}
+
+TEST(at_window_close_prints_before_it_acts_and_forgets_what_is_over) {
+    std::string order;
+    {
+        const examples::AtWindowClose connection([&] { order += "b"; }, [&] { order += "d"; });
+        {
+            const examples::AtWindowClose position([&] { order += "a"; });
+            examples::StopOnSignal::windowClosed();
+        }
+        EXPECT_EQ("abd", order);
+        examples::StopOnSignal::windowClosed();
+        EXPECT_EQ("abdbd", order);
+    }
+    examples::StopOnSignal::windowClosed();
+    EXPECT_EQ("abdbd", order);
+}
+
+TEST(ctrl_c_ends_a_waiting_sign_in_at_once) {  // nothing is open yet, so the normal answer of the system is right
+    Fake f;
+    static void (*during)(int) = nullptr;
+    during = SIG_ERR;
+    const auto before = std::signal(SIGINT, SIG_DFL);
+    f.s.onAuthenticate = [] {
+        during = std::signal(SIGINT, SIG_DFL);
+    };
+    EXPECT_EQ(0, whole(f, quickstart, "1001"));
+    EXPECT(during == SIG_DFL);
+    std::signal(SIGINT, before == SIG_ERR ? SIG_DFL : before);
 }
 
 TEST(example_trading_stopped_before_the_buy_sends_nothing) {

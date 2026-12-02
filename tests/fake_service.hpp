@@ -66,17 +66,21 @@ struct State {
     std::vector<std::pair<std::string, std::string>> symbols{{"7", "EURUSD"}};  // id and name; account 2002 has other ids
     std::vector<api::Position> positions{position("p1", "7", "7"), position("p2", "8", "0.00000001"), position("p9", "7", "1000.50")};
     std::deque<int> commandStates;                               // answers of GetCommand, before commandState
-    std::string commandOrderId;
+    std::string commandOrderId, commandPositionId;               // of the answers of GetCommand
     /// May change the answer to a trade. `nth` counts the calls of that operation from 1.
     std::function<grpc::Status(const std::string& operation, int nth, api::Command* reply)> onTrade;
     std::atomic<int> symbolsDelayMs{0}, emptySymbols{0}, failCommands{0}, failCommandsCode{0}, quietAfter{0}, streamCode{grpc::StatusCode::UNAVAILABLE};
     /// May change the answer to OpenedOrders. `nth` counts from 1.
     std::function<void(int nth, api::Snapshot* reply)> onOpenedOrders;
     std::string tokenAccount;
+    std::function<void()> onAuthenticate;
     std::atomic<bool> busySymbols{false};
     std::atomic<int> connectDelayMs{0}, disconnectDelayMs{0}, failConnects{0}, connectCode{0}, quoteBurst{0};
     std::atomic<long long> lastSequence{0};
     std::string connectDetail;
+    std::atomic<bool> realConnections{false};  // a connection opens at the end of Connect, also when the client went away, and Disconnect needs an open one
+    std::atomic<int> connectsCutOff{0};
+    std::map<std::string, std::string> live;   // then: the open connections and their accounts
     std::map<std::string, grpc::Status> disconnectFailures;      // by connection id
     std::string failCommandsDetail, streamDetail = "SERVICE_STARTING: wait";
     std::atomic<int> failReads{0}, failStreams{0}, commandMissing{0}, streamsEnded{0};
@@ -149,6 +153,7 @@ public:
     explicit FakeAuth(State& state) : s(state) {}
     grpc::Status Authenticate(grpc::ServerContext* context, const api::AuthenticationRequest* request, api::AuthenticationReply* reply) override {
         FAKE_SAW("Authenticate");
+        if (s.onAuthenticate) s.onAuthenticate();
         reply->set_grant_id("grant-1");
         if (s.noAccounts) return grpc::Status::OK;
         auto* account = reply->add_accounts();
@@ -177,11 +182,19 @@ public:
             std::lock_guard<std::mutex> lock(s.mutex);
             if (s.failConnects == 0) s.accountOf[std::string(data->id())] = std::string(request->account_id());
         }
-        for (int waited = 0; waited < s.connectDelayMs && !s.stopping; waited += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const std::string id(data->id());
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(s.connectDelayMs);
+        while (std::chrono::steady_clock::now() < until && !s.stopping) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const bool cutOff = context->IsCancelled();
         if (s.failConnects > 0) {
             --s.failConnects;
             return failure(s.connectCode, s.connectDetail);
         }
+        if (s.realConnections) {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            s.live[id] = std::string(request->account_id());
+        }
+        if (cutOff) ++s.connectsCutOff;
         data->set_account_id(request->account_id());
         data->set_environment("demo");
         data->set_created_ms(9007199254740993LL);
@@ -205,6 +218,7 @@ public:
         std::lock_guard<std::mutex> lock(s.mutex);
         const auto id = context->client_metadata().find("id");  // of this call: several may run at the same time
         if (id == context->client_metadata().end()) return grpc::Status::OK;
+        if (s.realConnections && s.live.erase(std::string(id->second.data(), id->second.size())) == 0) return failure(grpc::StatusCode::NOT_FOUND, "TERMINAL_INSTANCE_NOT_FOUND: gone");
         const auto refused = s.disconnectFailures.find(std::string(id->second.data(), id->second.size()));
         if (refused != s.disconnectFailures.end()) return refused->second;
         return grpc::Status::OK;
@@ -325,6 +339,7 @@ public:
             s.commandStates.pop_front();
         }
         reply->set_order_id(s.commandOrderId);
+        reply->set_position_id(s.commandPositionId);
         return grpc::Status::OK;
     }
 

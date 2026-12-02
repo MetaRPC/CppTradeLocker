@@ -32,6 +32,15 @@ std::optional<Decimal> sizeOf(const api::Position& position) {
     }
 }
 
+/// True when a position is smaller than it was, or on the other side.
+bool isLess(const api::Position& now, const api::Position& before) {
+    if (now.side() != before.side()) return true;
+    const auto size = sizeOf(now), earlier = sizeOf(before);
+    if (!size || !earlier) return now.quantity().value() != before.quantity().value();
+    const auto change = Decimal::difference(*size, *earlier);
+    return !change || change->sign() < 0;
+}
+
 }  // namespace
 
 TradeCommand TradeLockerSugar::market(const std::string& symbol, const char* side, const Decimal& units, const TradeOptions& options) {
@@ -101,27 +110,16 @@ MarketResult TradeLockerSugar::marketAndWait(const std::string& symbol, const ch
         checkStop();
         return result;
     }
+    // Only the position that the command names is the position of this order. Size, side and time prove nothing.
+    const std::string own = !result.command.position_id().empty() ? std::string(result.command.position_id()) : std::string(result.command.message().confirmed_position().id());
     // A new position can take a moment to appear.
     for (int attempt = 1; attempt <= POSITION_TRIES; ++attempt) {
         if (attempt > 1) core->pause(POSITION_PAUSE, options.cancel);
         checkStop();
-        std::vector<api::Position> found, otherSide;
+        std::map<std::string, api::Position> now;
         try {
-            const auto now = service_.account().openedOrders(call);
-            for (const auto& position : now.positions()) {
-                const auto old = before.find(std::string(position.id()));
-                const bool changed = old == before.end() || old->second.quantity().value() != position.quantity().value() || old->second.side() != position.side();
-                if (!result.command.position_id().empty()) {
-                    if (position.id() == result.command.position_id()) found.push_back(position);
-                } else if (changed && position.symbol_id() == symbolId) {
-                    if (position.side() == side) {
-                        found.push_back(position);
-                    } else if (old != before.end()) {  // the order went against an older position
-                        otherSide.push_back(position);
-                    }
-                }
-            }
-            result.note = "No position was found for this order.";
+            const auto snapshot = service_.account().openedOrders(call);
+            for (const auto& position : snapshot.positions()) now[std::string(position.id())] = position;
         } catch (const ApiException& error) {
             checkStop();
             if (error.code() == "CONNECTION_CHANGED") stop("the connection was connected to another account");
@@ -130,30 +128,44 @@ MarketResult TradeLockerSugar::marketAndWait(const std::string& symbol, const ch
         } catch (const std::exception& error) {
             stop(std::string("the positions could not be read (") + error.what() + ")");
         }
-        if (found.empty()) found = otherSide;
-        if (found.size() == 1) {
-            const auto old = before.find(std::string(found[0].id()));
-            result.position = found[0];
+        result.candidates.clear();
+        result.olderChanged.clear();
+        for (const auto& one : now) {
+            const auto old = before.find(one.first);
+            const bool changed = old == before.end() || old->second.quantity().value() != one.second.quantity().value() || old->second.side() != one.second.side();
+            if (changed && one.first != own && one.second.symbol_id() == symbolId) result.candidates.push_back(one.second);
+        }
+        for (const auto& old : before) {
+            const auto found = now.find(old.first);
+            if (old.second.symbol_id() == symbolId && (found == now.end() || isLess(found->second, old.second))) result.olderChanged.push_back(old.second);
+        }
+        const std::string older = result.olderChanged.empty() ? "" : " An older position of this symbol is gone, smaller or on the other side now, so it is not clear what this order did.";
+        const auto found = own.empty() ? now.end() : now.find(own);
+        if (found != now.end()) {
+            const auto old = before.find(own);
+            result.position = found->second;
             result.existedBefore = old != before.end();
             result.note.clear();
-            const auto size = sizeOf(found[0]);
-            if (found[0].side() == side && size) {
-                if (!result.existedBefore) {
-                    result.filled = size;
-                } else if (old->second.side() == side) {
-                    const auto earlierSize = sizeOf(old->second);
-                    if (earlierSize) result.filled = Decimal::difference(*size, *earlierSize);
+            auto size = sizeOf(found->second);
+            if (size && result.existedBefore) {
+                const auto earlierSize = sizeOf(old->second);
+                if (earlierSize && old->second.side() == side) {
+                    size = Decimal::difference(*size, *earlierSize);
+                } else {
+                    size.reset();
                 }
             }
+            // More than ordered, or nothing at all: then other trades are in these numbers.
+            const auto rest = size ? Decimal::difference(units, *size) : std::nullopt;
+            if (found->second.side() == side && size && size->sign() > 0 && rest && rest->sign() >= 0) result.filled = size;
             if (result.existedBefore) result.note = "This position was open before the order. It is not only from this order.";
             if (!result.filled) result.note += (result.note.empty() ? "" : " ") + std::string("It is not clear how many units this order filled.");
+            if (!older.empty()) result.note += result.note.empty() ? older.substr(1) : older;
             checkStop();
             return result;
         }
-        if (found.size() > 1) {
-            result.note = "Several positions changed at the same time, so it is not clear which one belongs to this order.";
-            break;
-        }
+        result.note = (own.empty() ? "The service named no position for this order, so it is not clear which position is its own." : "The position of this order was not found.") + older;
+        if (own.empty() && !result.candidates.empty()) break;  // nothing can prove more
     }
     result.note += " A position may be open: check.";
     checkStop();

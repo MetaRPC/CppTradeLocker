@@ -2,6 +2,14 @@
 
 The middle layer: decimals, symbol names, and waiting for the result of a trade.
 
+The code on this page needs:
+
+```cpp
+#include <metarpc/tradelocker.hpp>
+#include <iostream>
+using namespace metarpc::tradelocker;
+```
+
 ```cpp
 TradeLockerService service(account);
 auto balance = service.balance();

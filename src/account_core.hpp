@@ -9,7 +9,9 @@
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -39,6 +41,8 @@ void needTime(std::chrono::milliseconds time, const char* name);
 
 /// True when the answer to a call is a refusal that the service really sent. Everything else may have been executed.
 bool isRefusal(const grpc::Status& status);
+/// The spelling the service uses: a GUID in lower case with dashes. Any other text stays as it is.
+std::string canonicalId(const std::string& connectionId);
 /// Refuses an id that gRPC cannot send.
 void needSendable(const std::string& connectionId);
 
@@ -61,11 +65,13 @@ struct AccountCore : std::enable_shared_from_this<AccountCore> {
         std::uint64_t opened = 0;   ///< grows with every Connect and Disconnect of the id
         std::uint64_t changes = 0;  ///< grows when the id is disconnected or connected to another account
         bool closed = false;        ///< disconnected, and not connected again
+        std::uint64_t ticket = 0;   ///< the newest Connect that was begun
     };
     static constexpr std::size_t REMEMBERED_TRADES = 10000;
     static constexpr int READ_TRIES = 3;
 
     std::string apiKey, grpcServer, givenId;
+    mutable std::atomic<bool> givenUsed{false};  // something was sent with givenId since it was closed: it may be open
     bool plain = false;
     std::chrono::milliseconds streamSilence{};
     std::shared_ptr<grpc::Channel> channel;
@@ -85,6 +91,14 @@ struct AccountCore : std::enable_shared_from_this<AccountCore> {
     std::map<std::string, std::string> pendingIds;  // ids of Connect calls whose answer was lost, by grant and account
     std::map<std::string, Identity> identities;     // by connection id
     std::uint64_t opened = 0;
+    struct Connecting {
+        std::string connection;
+        std::chrono::steady_clock::time_point until;  ///< it has ended by then
+    };
+    std::uint64_t tickets = 0;
+    std::map<std::uint64_t, Connecting> connecting;  // every Connect on its way, by ticket
+    std::condition_variable connectsChanged;
+    std::map<std::string, bool> unclear;  // ids of Connect calls without a clear answer. true: an older connection with this id may exist too
     std::vector<api::ProviderAccount> accounts;
     std::chrono::milliseconds callTimeout{};
     mutable std::map<std::string, Sent> sent;  // by connection id, operation and request id
@@ -162,6 +176,28 @@ struct AccountCore : std::enable_shared_from_this<AccountCore> {
         if (std::find(openIds.begin(), openIds.end(), connectionId) == openIds.end()) openIds.push_back(connectionId);
     }
 
+    // ------------------------------------------------------------ Disconnect never overtakes Connect
+
+    /// Waits for every Connect that is on its way now: of one id, or of all. False: one of them did not end in time.
+    bool waitForConnects(const std::optional<std::string>& connectionId) {
+        std::unique_lock<std::mutex> lock(mutex);
+        std::map<std::uint64_t, std::chrono::steady_clock::time_point> before;
+        for (const auto& one : connecting) {
+            if (!connectionId || one.second.connection == *connectionId) before.emplace(one.first, one.second.until);
+        }
+        for (const auto& one : before) {  // close() must not end this wait
+            if (!connectsChanged.wait_until(lock, one.second, [&] { return connecting.count(one.first) == 0; })) return false;
+        }
+        return true;
+    }
+
+    /// Closes one connection. `closed` is true when it is sure that nothing of it is left at the service.
+    struct Closing {
+        grpc::Status status;
+        bool closed = false;
+    };
+    Closing closeConnection(const std::string& connectionId);
+
     // ------------------------------------------------------------ where trades were sent
 
     static std::string sentKey(const std::string& connectionId, const std::string& operation, const std::string& clientRequestId) {
@@ -208,7 +244,9 @@ struct AccountCore : std::enable_shared_from_this<AccountCore> {
 
     void addHeaders(grpc::ClientContext& context, const std::string& connectionId) const {
         context.AddMetadata("apikey", apiKey);
-        if (!connectionId.empty()) context.AddMetadata("id", connectionId);
+        if (connectionId.empty()) return;
+        context.AddMetadata("id", connectionId);
+        if (connectionId == givenId) givenUsed = true;
     }
 
     /// Waits. Returns true at once when the account is closed or the token is cancelled.
@@ -219,7 +257,8 @@ struct AccountCore : std::enable_shared_from_this<AccountCore> {
         return wake.waitFor(time);
     }
 
-    /// One call, sent once. `stoppable` is false only for Disconnect: it must go out also while everything else is being stopped.
+    /// One call, sent once. `stoppable` is false for Connect and Disconnect: a Connect that is cut off may still open a connection, which is billed,
+    /// and a Disconnect must go out also while everything else is being stopped.
     template <class Stub, class Request, class Reply>
     grpc::Status call(Stub& stub, grpc::Status (Stub::*method)(grpc::ClientContext*, const Request&, Reply*), const Request& request, Reply& reply,
                       const std::string& connectionId, const CallOptions& options = {}, bool stoppable = true) const {

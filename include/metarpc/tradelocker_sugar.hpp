@@ -16,12 +16,17 @@ namespace tradelocker {
 struct MarketResult {
     /// The last state of the order.
     TradeCommand command;
-    /// The position it opened or changed, with its real size. Nothing: no position was found, see `note`.
+    /// The position of this order, with its real size: the one the service names in the command. Nothing: the service named none, or it is not there. See `note`.
+    /// A position is never guessed from its size or its time: another trade can open the same one at the same moment.
     std::optional<api::Position> position;
     /// True when the position was there before the order (the account adds orders of one symbol together). Then it is not only yours to close or protect.
     bool existedBefore = false;
-    /// The units this order filled. Nothing: cannot tell.
+    /// The units this order filled, never more than you ordered. Nothing: cannot tell.
     std::optional<Decimal> filled;
+    /// Other positions of the symbol that are new or different now. One of them may belong to this order, or to somebody else's. Look, but do not close them blindly.
+    std::vector<api::Position> candidates;
+    /// Positions of the symbol that were there before the order and are gone, smaller or on the other side now, as they were before.
+    std::vector<api::Position> olderChanged;
     /// What is not clear, in words. Unless the order was refused, a position may be open: check.
     std::string note;
     /// The connection the order was sent on. Keep it private.
@@ -78,7 +83,7 @@ public:
     TradeCommand buyMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
     /// Sells at market. See buyMarket().
     TradeCommand sellMarket(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});
-    /// Buys at market, waits for the result and finds the position. The order is sent once. A lost answer is asked about; when nobody knows what happened it
+    /// Buys at market, waits for the result and reads the position the service names. The order is sent once. A lost answer is asked about; when nobody knows what happened it
     /// throws TradeOutcomeUnknown. COMPLETED does not mean "fully filled": look at `filled` and at the size of the position.
     /// When you stop it after the order was sent it throws MarketStopped, which holds what is known.
     MarketResult buyMarketAndWait(const std::string& symbol, const Decimal& units, const TradeOptions& options = {});

@@ -1,5 +1,13 @@
 # Streaming
 
+The code on this page needs:
+
+```cpp
+#include <metarpc/tradelocker.hpp>
+#include <iostream>
+using namespace metarpc::tradelocker;
+```
+
 ```cpp
 StreamHandlers handlers;
 handlers.onEvent = [](const api::StreamEvent& event) { std::cout << event.quote().bid().value() << std::endl; };
