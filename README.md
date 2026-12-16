@@ -8,7 +8,7 @@ Read accounts, stream prices and trade on TradeLocker from C++17. You talk to th
 
 > **Preview.** The method names of this SDK may still change. Test with a demo account before you rely on it.
 
-**Before you connect.** [Estimate the cost](https://mrpc.pro/tools/terminal-cost?lang=en&utm_source=github&utm_medium=referral&utm_campaign=provider_sdk_setup&utm_content=cpptradelocker_en). Select **cTrader / TradeLocker**, set the number of connected accounts and enter zero copiers for an API-only estimate. [Check the public TradeLocker REST contract](https://mrpc.pro/openapi/tl.json) or [run the Postman and Bruno checks](https://github.com/MetaRPC/MetaRPC/tree/main/api-clients). These checks need no broker credentials. The SDK below uses gRPC.
+**Before you connect.** [Estimate the cost](https://mrpc.pro/tools/terminal-cost?lang=en&utm_source=github&utm_medium=referral&utm_campaign=provider_sdk_setup&utm_content=cpptradelocker_en). Select **cTrader / TradeLocker**, set the number of connected accounts and enter zero copiers for an API-only estimate. [Preview the C++ REST request](https://livecodes.io/?mode=result&config=https://raw.githubusercontent.com/MetaRPC/MetaRPC/0243b5b48ba2d9336d17efe451fc492f5b6d1d2a/request-lab/livecodes.json&htmlAttrs=data-lab%3D%22tl--cpp%22) without credentials. [Check the public TradeLocker REST contract](https://mrpc.pro/openapi/tl.json) or [run the Postman and Bruno checks](https://github.com/MetaRPC/MetaRPC/tree/main/api-clients). The SDK below uses gRPC.
 
 <details>
 <summary>Cost calculator in 16 languages</summary>
